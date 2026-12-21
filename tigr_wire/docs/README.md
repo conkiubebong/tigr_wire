@@ -85,10 +85,36 @@ in a message can change it.
 One deadline covers a whole frame, so a peer that sends slowly cannot extend it. A partial frame is
 never parsed; every frame-level failure asks the caller to close the connection.
 
+## Strict JSON builders
+
+Use `jv_push_take(array, source)` and `jv_set_take(object, key, source)` to move the
+last item from a nonempty `list[JVal]` into a container. `jv_set_take` replaces an
+existing member in place. Both functions consume one item, leaving earlier items
+in `source` available to its owner.
+
+```tigr
+from tigr_wire import JVal, jv_obj, jv_int, jv_set_take
+
+obj: JVal = jv_obj()
+source: list[JVal] = [jv_int(42)]
+jv_set_take(obj, "count", source)
+```
+
+The legacy `jv_set` and `jv_push` share a caller-owned node with the destination.
+Callers that rely on that aliasing can keep using the default ownership mode.
+Strict mode rejects those functions because the parameter is borrowed (E0403).
+
+`jv_get_copy` and `jv_without_copy` return independent trees. Filtering removes
+only the named root members. Copies keep member order and raise `ValueError`
+when a subtree exceeds the codec's depth or collection limit. To read a field
+without copying, obtain its index with `jv_find` and read `obj.items[index]`
+in place. `jv_get` and the shallow `jv_without` keep their aliasing behavior in
+default builds.
+
 ## Known limits
 
-- Not `--strict` clean: the value tree stores borrowed parameters (E0403). Default native builds and
-  `daomai run` are tested.
+- The legacy envelope fixture path uses aliasing accessors and moves an error
+  out of its decoded result. Run that suite with default ownership checking.
 - A `list[u8]` payload costs about 8 bytes of memory per byte on DaoMai 0.2.36, so a 4 MiB frame
   peaks near 35-50 MB.
 - `CONTEXT_GET` and `CONTEXT_REPLY` bodies only get the generic checks: the contract names no fields.

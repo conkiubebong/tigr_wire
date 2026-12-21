@@ -35,3 +35,19 @@ See [tigr_wire/docs](tigr_wire/docs/README.md).
 
 Verified on windows-x64 (DaoMai 0.2.36): `daomai run` and native. The core builds for android-arm64
 and android-armv7; nothing has run on ARM.
+
+To run the strict JSON builder tests from this checkout (DaoMai 0.2.36):
+
+```powershell
+$runtime = Split-Path (Get-Command daomai).Source
+$paths = @('--path', '.', '--path', $runtime)
+daomai run --strict --no-cache @paths tests/test_json.tg
+New-Item -ItemType Directory -Force work/builder-strict | Out-Null
+daomai build --strict --no-cache @paths tests/test_json.tg --target windows-x64 -o work/builder-strict/json.exe
+./work/builder-strict/json.exe
+daomai build --strict --no-cache @paths tests/test_json.tg --target linux-x64 -o work/builder-strict/json-linux
+```
+
+Run `work/builder-strict/json-linux` from the checkout on a Linux x64 host. The
+[strict builder API](tigr_wire/docs/README.md#strict-json-builders) documents moves
+and snapshots alongside the legacy aliasing helpers.

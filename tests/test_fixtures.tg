@@ -15,7 +15,7 @@ from tigr_wire.envelope import Session, EnvResult, ROLE_COORDINATOR, ROLE_WORKER
 from tigr_wire.errors import WireError
 from tigr_wire.digest import DigestResult, canonical_digest, canonical_digest_without
 
-DEFAULT_FIXTURES: str = "E:/github/TigrAI/contracts/v1/fixtures"
+DEFAULT_FIXTURES: str = "../TigrAI/contracts/v1/fixtures"
 
 
 def env_outcome(fx: str, file: str, receiver: str, established: bool) -> str:
@@ -44,6 +44,13 @@ def walk_claims(v: JVal, k: Kit, where: str, count: list[int]) -> None:
 
 def main() -> int:
     k: Kit = Kit()
+    aliases: JResult = decode_text('{"keep":{"n":1},"omit":0}')
+    alias: JVal = jv_get(aliases.val, "keep")
+    alias.items[0].i = 2
+    keys_to_drop: list[str] = ["omit"]
+    shallow: JVal = jv_without(aliases.val, keys_to_drop)
+    shallow.items[0].items[0].i = 3
+    k.eq("legacy shallow builders retain aliasing", str(alias.items[0].i), "3")
     fx: str = DEFAULT_FIXTURES
     out_dir: str = ""
     if len(sys.argv) > 1:

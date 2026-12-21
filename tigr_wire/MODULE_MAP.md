@@ -20,6 +20,7 @@ implements are the TANN contract set 1.0.0 (`TigrAI/contracts/v1/common.md` sect
 | Strict bounded JSON decoding with contract error details | `decode_json`, `decode_object`, `decode_text`, `JVal`, `JResult` |
 | Canonical JSON (sorted raw-UTF-8 keys, minimal escapes, no floats) and sorted compact JSON | `canonical_bytes`, `encode_bytes`, `JBytes` |
 | Build values | `jv_obj`, `jv_arr`, `jv_str`, `jv_int`, `jv_bool`, `jv_float`, `jv_set`, `jv_push`, `jv_get`, `jv_has`, `jv_without` |
+| Strict builders | `jv_set_take`, `jv_push_take`, `jv_get_copy`, `jv_without_copy` |
 | Frames: u32 big-endian length, 1 MiB default, 4 MiB hard cap, checked before allocation | `encode_frame`, `check_length`, `FrameDecoder`, `clamp_max_frame` |
 | Envelope validation in contract order, session identity, role checks | `Envelope`, `EnvIds`, `Session`, `parse_envelope`, `validate_envelope`, `encode_envelope` |
 | Version negotiation | `negotiate_version`, `negotiate_hello` |

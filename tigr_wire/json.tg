@@ -116,6 +116,12 @@ def jv_push(arr: JVal, v: JVal) -> None:
     arr.items.append(v)
 
 
+def jv_push_take(arr: JVal, source: list[JVal]) -> None:
+    """Move the last value of `source` into the array. `source` must be nonempty."""
+    v: JVal = source.pop()
+    arr.items.append(v)
+
+
 def jv_find(obj: JVal, key: str) -> int:
     """Index of member `key` in `obj`, or -1."""
     if obj.kind != JV_OBJ:
@@ -132,6 +138,17 @@ def jv_find(obj: JVal, key: str) -> int:
 def jv_set(obj: JVal, key: str, v: JVal) -> None:
     """Add member `key`, or replace its value."""
     at: int = jv_find(obj, key)
+    if at >= 0:
+        obj.items[at] = v
+        return
+    obj.keys.append(key)
+    obj.items.append(v)
+
+
+def jv_set_take(obj: JVal, key: str, source: list[JVal]) -> None:
+    """Move the last value of `source` into `key`, replacing any previous value."""
+    at: int = jv_find(obj, key)
+    v: JVal = source.pop()
     if at >= 0:
         obj.items[at] = v
         return
@@ -165,6 +182,51 @@ def jv_without(obj: JVal, drop: list[str]) -> JVal:
         if not skip:
             out.keys.append(k)
             out.items.append(obj.items[i])
+        i += 1
+    return out
+
+
+def _check_snapshot_limits(v: JVal, depth: int) -> None:
+    if len(v.items) > MAX_COLLECTION or len(v.keys) > MAX_COLLECTION:
+        raise ValueError("JSON snapshot exceeds the collection limit")
+    if depth >= MAX_DEPTH and (v.kind == JV_OBJ or v.kind == JV_ARR or len(v.items) > 0):
+        raise ValueError("JSON snapshot exceeds the depth limit")
+
+
+def _snapshot(v: JVal, depth: int) -> JVal:
+    _check_snapshot_limits(v, depth)
+    out: JVal = JVal(v.kind)
+    out.b = v.b
+    out.i = v.i
+    out.f = v.f
+    out.s = v.s
+    for key in v.keys:
+        out.keys.append(key)
+    for item in v.items:
+        child: JVal = _snapshot(item, depth + 1)
+        out.items.append(child)
+    return out
+
+
+def jv_get_copy(obj: JVal, key: str) -> JVal:
+    """Return an independent copy of a member, or JV_NONE if it is absent."""
+    at: int = jv_find(obj, key)
+    if at < 0:
+        return jv_none()
+    return _snapshot(obj.items[at], 0)
+
+
+def jv_without_copy(obj: JVal, drop: list[str]) -> JVal:
+    """Return an independent object copy without the named root members."""
+    _check_snapshot_limits(obj, 0)
+    out: JVal = jv_obj()
+    i: int = 0
+    while i < len(obj.keys):
+        key: str = obj.keys[i]
+        if key not in drop:
+            child: JVal = _snapshot(obj.items[i], 1)
+            out.keys.append(key)
+            out.items.append(child)
         i += 1
     return out
 

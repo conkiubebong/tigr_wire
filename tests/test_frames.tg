@@ -7,7 +7,7 @@ from tigr_wire.json import JVal, JResult, JBytes, JV_ARR, decode_object, decode_
 from tigr_wire.frame import FrameDecoder, FrameBytes, FD_NEED_MORE, FD_FRAME, FD_ERROR, DEFAULT_MAX_FRAME, HARD_MAX_FRAME, encode_frame, check_length, clamp_max_frame
 from tigr_wire.envelope import Session, EnvResult, ROLE_COORDINATOR, parse_envelope
 
-DEFAULT_FIXTURES: str = "E:/github/TigrAI/contracts/v1/fixtures"
+DEFAULT_FIXTURES: str = "../TigrAI/contracts/v1/fixtures"
 
 
 def run_vector(hexs: str) -> str:

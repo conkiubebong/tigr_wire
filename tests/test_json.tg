@@ -3,7 +3,8 @@
 import sys
 from testkit import Kit
 from tigr_wire.errors import WireError
-from tigr_wire.json import JVal, JResult, JBytes, JV_OBJ, JV_STR, decode_text, decode_object, decode_json, canonical_bytes, encode_bytes, bytes_text, hex_bytes, unhex, str_bytes, jv_obj, jv_int, jv_str, jv_set, jv_float, jv_arr, jv_push, MAX_DEPTH, MAX_COLLECTION
+from tigr_wire.json import JVal, JResult, JBytes, JV_NONE, JV_OBJ, JV_STR, decode_text, decode_object, decode_json, canonical_bytes, encode_bytes, bytes_text, hex_bytes, unhex, str_bytes, jv_obj, jv_int, jv_str, jv_float, jv_arr, MAX_DEPTH, MAX_COLLECTION
+from tigr_wire import jv_set_take, jv_push_take, jv_get_copy, jv_without_copy
 
 
 def canon(text: str) -> str:
@@ -58,6 +59,23 @@ def big_array(n: int) -> str:
     return "".join(parts)
 
 
+def check_builder_copies(k: Kit) -> None:
+    parsed: JResult = decode_text('{"a":{"skip":1},"skip":2}')
+    member: JVal = jv_get_copy(parsed.val, "a")
+    member.items[0].i = 9
+    copy_bytes: JBytes = canonical_bytes(member)
+    k.eq("builder-get-copy-independence", bytes_text(copy_bytes.data), '{"skip":9}')
+    missing: JVal = jv_get_copy(parsed.val, "missing")
+    k.eq("builder-get-copy-missing", str(missing.kind), str(JV_NONE))
+    skip: list[str] = ["skip"]
+    filtered: JVal = jv_without_copy(parsed.val, skip)
+    filtered_bytes: JBytes = canonical_bytes(filtered)
+    k.eq("builder-without-copy-omits-root-only", bytes_text(filtered_bytes.data), '{"a":{"skip":1}}')
+    filtered.items[0].items[0].i = 8
+    original: JBytes = canonical_bytes(parsed.val)
+    k.eq("builder-without-copy-independence", bytes_text(original.data), '{"a":{"skip":1},"skip":2}')
+
+
 def main() -> int:
     k: Kit = Kit()
     # --- ordering, whitespace, nesting
@@ -88,8 +106,8 @@ def main() -> int:
     k.eq("float-encode", bytes_text(fb.data), '{"a":[1e-7],"x":0.62}')
     bf: JVal = jv_obj()
     nan: float = float("nan")
-    fv: JVal = jv_float(nan)
-    jv_set(bf, "x", fv)
+    fv: list[JVal] = [jv_float(nan)]
+    jv_set_take(bf, "x", fv)
     fe: JBytes = encode_bytes(bf)
     k.eq("float-nan-encode", fe.err.text(), "MALFORMED/float.nonfinite")
     # --- strings
@@ -149,23 +167,30 @@ def main() -> int:
     ob: JBytes = canonical_bytes(o)
     k.eq("builder-dup", ob.err.text(), "MALFORMED/json.duplicate_key")
     o2: JVal = jv_obj()
-    huge: JVal = jv_int(9007199254740992)
-    jv_set(o2, "n", huge)
+    huge: list[JVal] = [jv_int(9007199254740992)]
+    jv_set_take(o2, "n", huge)
     ob2: JBytes = canonical_bytes(o2)
     k.eq("builder-range", ob2.err.text(), "MALFORMED/int.range")
     o3: JVal = jv_obj()
-    s3: JVal = jv_str("é\"\n")
-    jv_set(o3, "z", s3)
+    values: list[JVal] = [jv_str("old"), jv_str("unused")]
+    jv_set_take(o3, "z", values)
+    values.append(jv_str("é\"\n"))
+    jv_set_take(o3, "z", values)
+    k.eq("builder-take-replace-consumes-last", str(len(values)), "1")
+    k.eq("builder-take-keeps-earlier-item", values[0].s, "old")
     arr: JVal = jv_arr()
-    i3: JVal = jv_int(-5)
-    jv_push(arr, i3)
-    jv_set(o3, "a", arr)
+    i3: list[JVal] = [jv_int(-5)]
+    jv_push_take(arr, i3)
+    k.eq("builder-push-consumes-last", str(len(i3)), "0")
+    values.append(arr)
+    jv_set_take(o3, "a", values)
     ob3: JBytes = canonical_bytes(o3)
     k.eq("builder", bytes_text(ob3.data), '{"a":[-5],"z":"é\\"\\n"}')
     # --- idempotence: canonical(decode(canonical(x))) == canonical(x)
     once: str = canon('{"z":{"b":[true,{"y":"\\u00e9","x":-1}],"a":"\\t"},"m":0}')
     twice: str = canon(once)
     k.eq("idempotent", twice, once)
+    check_builder_copies(k)
     return k.done("test_json")
 
 
