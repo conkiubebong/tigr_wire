@@ -1,0 +1,71 @@
+# tigr_wire.errors - the v1 Error taxonomy (TANN contract common.md section 4).
+#
+# A WireError is the in-process form of a contract `Error`: a closed `code`, the `category`
+# that the code fixes, and an open dotted `detail`. `ok()` is true for the empty value that
+# every check returns when nothing failed.
+
+ERROR_CODES: list[str] = ["MALFORMED", "INVALID_INPUT", "UNSUPPORTED", "CAPABILITY_UNVERIFIED", "OVERFLOW", "NO_CAPACITY", "THERMAL", "TIMEOUT", "CANCELLED", "LEASE_STALE", "RESOURCE_CLOSED", "RESOURCE_BUSY", "DIGEST_FAILED", "MODEL_ERROR", "TRANSPORT", "PERMISSION", "POLICY", "INTERNAL"]
+ERROR_CATEGORIES: list[str] = ["CLIENT", "CLIENT", "PLATFORM", "PLATFORM", "CLIENT", "CAPACITY", "CAPACITY", "LIFECYCLE", "LIFECYCLE", "LIFECYCLE", "LIFECYCLE", "LIFECYCLE", "INTEGRITY", "INTEGRITY", "PLATFORM", "POLICY", "POLICY", "INTERNAL"]
+CATEGORY_NAMES: list[str] = ["CLIENT", "CAPACITY", "LIFECYCLE", "INTEGRITY", "PLATFORM", "POLICY", "INTERNAL"]
+
+
+class WireError:
+    """A contract Error without the free-text fields: code, category and detail.
+    `code == ""` means no error."""
+    code: str
+    category: str
+    detail: str
+
+    def __init__(self, code: str, detail: str) -> None:
+        self.code = code
+        self.category = category_of(code)
+        self.detail = detail
+
+    def ok(self) -> bool:
+        """True when this value carries no error."""
+        return self.code == ""
+
+    def text(self) -> str:
+        """"CODE/detail", or "ok"."""
+        if self.code == "":
+            return "ok"
+        return self.code + "/" + self.detail
+
+
+def no_error() -> WireError:
+    """The empty WireError returned by checks that passed."""
+    return WireError("", "")
+
+
+def wire_error(code: str, detail: str) -> WireError:
+    """A WireError with the category fixed by `code`."""
+    return WireError(code, detail)
+
+
+def category_of(code: str) -> str:
+    """The category the contract fixes for `code`. An unknown code maps to INTERNAL
+    (common.md 4.3: a receiver only falls back to a sender-given category it knows)."""
+    if code == "":
+        return ""
+    i: int = 0
+    while i < len(ERROR_CODES):
+        if ERROR_CODES[i] == code:
+            return ERROR_CATEGORIES[i]
+        i += 1
+    return "INTERNAL"
+
+
+def is_known_code(code: str) -> bool:
+    """True for the 18 codes of contract set 1.0.0."""
+    for c in ERROR_CODES:
+        if c == code:
+            return True
+    return False
+
+
+def is_known_category(cat: str) -> bool:
+    """True for the 7 ErrorCategory values."""
+    for c in CATEGORY_NAMES:
+        if c == cat:
+            return True
+    return False

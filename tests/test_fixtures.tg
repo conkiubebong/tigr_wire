@@ -1,0 +1,156 @@
+# Conformance against contracts/v1/fixtures (read from the contract directory):
+#  - every envelope-shaped fixture (valid and invalid) through parse_envelope with the
+#    sender role the fixture implies, expecting the INDEX.json outcome;
+#  - the Claim and ExpertResult fixtures through their validators;
+#  - every Claim embedded in the valid capability reports;
+#  - canonical JSON of every decodable fixture file: decode -> canonical -> decode ->
+#    canonical is byte-identical, and the canonical bytes are written to OUT_DIR for the
+#    external differential check; digests of the hashed objects are printed.
+# Run: daomai run --path . --path tests --path <tigr_sha256> tests/test_fixtures.tg [FIXTURES_DIR] [OUT_DIR]
+import fs
+import sys
+from testkit import Kit, read_file_bytes
+from tigr_wire.json import JVal, JResult, JBytes, JV_OBJ, JV_ARR, JV_STR, decode_object, canonical_bytes, encode_bytes, jv_get, jv_has, hex_bytes, bytes_equal, bytes_text
+from tigr_wire.envelope import Session, EnvResult, ROLE_COORDINATOR, ROLE_WORKER, parse_envelope, validate_claim, validate_expert_result
+from tigr_wire.errors import WireError
+from tigr_wire.digest import DigestResult, canonical_digest, canonical_digest_without
+
+DEFAULT_FIXTURES: str = "E:/github/TigrAI/contracts/v1/fixtures"
+
+
+def env_outcome(fx: str, file: str, receiver: str, established: bool) -> str:
+    raw: list[u8] = read_file_bytes(fx + "/" + file)
+    sess: Session = Session(receiver)
+    sess.established = established
+    er: EnvResult = parse_envelope(raw, sess)
+    return er.err.text()
+
+
+def walk_claims(v: JVal, k: Kit, where: str, count: list[int]) -> None:
+    """Validate every object that has both `status` and `source` string members as a Claim."""
+    if v.kind == JV_OBJ:
+        st: JVal = jv_get(v, "status")
+        src: JVal = jv_get(v, "source")
+        if st.kind == JV_STR and src.kind == JV_STR:
+            e: WireError = validate_claim(v)
+            k.eq("embedded claim in " + where, e.text(), "ok")
+            count[0] = count[0] + 1
+        for it in v.items:
+            walk_claims(it, k, where, count)
+    elif v.kind == JV_ARR:
+        for it2 in v.items:
+            walk_claims(it2, k, where, count)
+
+
+def main() -> int:
+    k: Kit = Kit()
+    fx: str = DEFAULT_FIXTURES
+    out_dir: str = ""
+    if len(sys.argv) > 1:
+        fx = sys.argv[1]
+    if len(sys.argv) > 2:
+        out_dir = sys.argv[2]
+    C: str = ROLE_COORDINATOR
+    W: str = ROLE_WORKER
+    # --- envelopes: (file, receiving role, session established, expected)
+    files: list[str] = ["valid/envelope_hello.json", "valid/envelope_hello_ack.json", "valid/envelope_model_state_warm.json", "valid/envelope_task_ack.json", "valid/envelope_task_nack_capability.json", "valid/envelope_task_offer.json", "valid/envelope_task_cancel.json", "valid/envelope_task_result_success.json", "valid/envelope_task_result_cancelled.json", "invalid/envelope_offer_draft_v0_1.json", "invalid/envelope_unknown_major.json", "invalid/envelope_duplicate_key.json", "invalid/envelope_worker_sends_model_evict.json"]
+    recv: list[str] = [C, W, C, C, C, W, W, C, C, W, C, C, C]
+    estab: list[bool] = [False, False, True, True, True, True, True, True, True, True, True, True, True]
+    expect: list[str] = ["ok", "ok", "ok", "ok", "ok", "ok", "ok", "ok", "ok", "MALFORMED/field.missing", "UNSUPPORTED/protocol.major", "MALFORMED/json.duplicate_key", "PERMISSION/role"]
+    i: int = 0
+    while i < len(files):
+        got: str = env_outcome(fx, files[i], recv[i], estab[i])
+        k.eq(files[i], got, expect[i])
+        print("fixture " + files[i] + " -> " + got + " (expect " + expect[i] + ")")
+        i += 1
+    # the same worker-sent MODEL_EVICT is refused by role, not by shape, whoever's session
+    # --- Claim and ExpertResult fixtures
+    cfiles: list[str] = ["invalid/claim_verified_no_evidence.json", "invalid/claim_build_only_from_catalog.json"]
+    cexp: list[str] = ["MALFORMED/claim.no_evidence", "MALFORMED/claim.source"]
+    i = 0
+    while i < len(cfiles):
+        raw: list[u8] = read_file_bytes(fx + "/" + cfiles[i])
+        jr: JResult = decode_object(raw)
+        got2: str = validate_claim(jr.val).text()
+        k.eq(cfiles[i], got2, cexp[i])
+        print("fixture " + cfiles[i] + " -> " + got2 + " (expect " + cexp[i] + ")")
+        i += 1
+    rfiles: list[str] = ["invalid/expert_result_pass_without_evidence.json", "invalid/expert_result_proposal_with_command.json"]
+    rexp: list[str] = ["MALFORMED/check.no_evidence", "MALFORMED/proposal.unknown_field"]
+    i = 0
+    while i < len(rfiles):
+        raw2: list[u8] = read_file_bytes(fx + "/" + rfiles[i])
+        jr2: JResult = decode_object(raw2)
+        got3: str = validate_expert_result(jr2.val).text()
+        k.eq(rfiles[i], got3, rexp[i])
+        print("fixture " + rfiles[i] + " -> " + got3 + " (expect " + rexp[i] + ")")
+        i += 1
+    # --- embedded claims in the valid capability reports and the HELLO capability
+    count: list[int] = [0]
+    capf: list[str] = ["valid/capability_windows_x64_probe_host.json", "valid/capability_zflip3_enrolled_unprobed.json", "valid/envelope_hello.json", "valid/backend_cpu_scalar_ref.json", "valid/model_manifest_safetensors_f32.json", "valid/model_manifest_bf16_registered_not_loadable.json"]
+    for cf in capf:
+        raw3: list[u8] = read_file_bytes(fx + "/" + cf)
+        jr3: JResult = decode_object(raw3)
+        walk_claims(jr3.val, k, cf, count)
+    print("embedded claims validated: " + str(count[0]))
+    k.check("found embedded claims", count[0] > 10)
+    # --- canonical JSON over every fixture file that decodes
+    idx_raw: list[u8] = read_file_bytes(fx + "/INDEX.json")
+    idx: JResult = decode_object(idx_raw)
+    k.eq("INDEX.json decodes", idx.err.text(), "ok")
+    entries: JVal = jv_get(idx.val, "fixtures")
+    n_canon: int = 0
+    n_float: int = 0
+    for ent in entries.items:
+        file: str = jv_get(ent, "file").s
+        raw4: list[u8] = read_file_bytes(fx + "/" + file)
+        jr4: JResult = decode_object(raw4)
+        if not jr4.err.ok():
+            print("canonical " + file + " -> not decodable: " + jr4.err.text())
+            continue
+        cb: JBytes = canonical_bytes(jr4.val)
+        mode: str = "canonical"
+        if not cb.err.ok():
+            # floats are legal outside hashed objects; use the sorted compact form
+            k.eq(file + " canonical refusal", cb.err.text(), "MALFORMED/canonical.float")
+            cb = encode_bytes(jr4.val)
+            mode = "encode(float)"
+            n_float += 1
+        k.eq(file + " encodes", cb.err.text(), "ok")
+        again: JResult = decode_object(cb.data)
+        k.eq(file + " re-decodes", again.err.text(), "ok")
+        cb2: JBytes = canonical_bytes(again.val)
+        if mode != "canonical":
+            cb2 = encode_bytes(again.val)
+        k.check(file + " idempotent", bytes_equal(cb.data, cb2.data))
+        n_canon += 1
+        if out_dir != "":
+            name: str = file.replace("/", "__")
+            fs.write_text(out_dir + "/" + name + ".tigr", bytes_text(cb.data))
+        print("canonical " + file + " -> " + mode + " " + str(len(cb.data)) + " bytes")
+    print("canonical files: " + str(n_canon) + " (with floats: " + str(n_float) + ")")
+    # --- digests of the hashed objects present in the fixtures (candidate goldens)
+    m1raw: list[u8] = read_file_bytes(fx + "/valid/model_manifest_safetensors_f32.json")
+    m1: JResult = decode_object(m1raw)
+    drop1: list[str] = ["manifest_digest"]
+    d1: DigestResult = canonical_digest_without(m1.val, drop1)
+    print("digest manifest_digest(model_manifest_safetensors_f32) = " + d1.hex + " " + d1.err.text())
+    k.eq("manifest f32 digest computed", d1.err.text(), "ok")
+    m2raw: list[u8] = read_file_bytes(fx + "/valid/model_manifest_bf16_registered_not_loadable.json")
+    m2: JResult = decode_object(m2raw)
+    d2: DigestResult = canonical_digest_without(m2.val, drop1)
+    print("digest manifest_digest(model_manifest_bf16_registered_not_loadable) = " + d2.hex + " " + d2.err.text())
+    k.eq("manifest bf16 digest computed", d2.err.text(), "ok")
+    oraw: list[u8] = read_file_bytes(fx + "/valid/envelope_task_offer.json")
+    oj: JResult = decode_object(oraw)
+    td: JVal = jv_get(oj.val, "body")
+    drop2: list[str] = ["idempotency_digest", "ttl_ms", "placement"]
+    d3: DigestResult = canonical_digest_without(td, drop2)
+    print("digest idempotency_digest(envelope_task_offer.body) = " + d3.hex + " " + d3.err.text())
+    k.eq("offer digest computed", d3.err.text(), "ok")
+    print("fixture value manifest_digest(f32) = " + jv_get(m1.val, "manifest_digest").s)
+    print("fixture value idempotency_digest(offer) = " + jv_get(td, "idempotency_digest").s)
+    return k.done("test_fixtures")
+
+
+sys.exit(main())

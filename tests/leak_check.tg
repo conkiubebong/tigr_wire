@@ -1,0 +1,52 @@
+# Leak gate (delta of live blocks, P02 method): repeat the decode -> validate -> encode ->
+# frame round trip N times. Build with --mem-stats and compare `live` for two values of N;
+# a per-iteration leak makes live grow with N.
+#   daomai build --path . --path tests tests/leak_check.tg -o work/bin/leak.exe --mem-stats
+#   work/bin/leak.exe 10 ; work/bin/leak.exe 1000
+import sys
+from tigr_wire.json import JVal, JResult, JBytes, decode_text, canonical_bytes, encode_bytes, str_bytes
+from tigr_wire.frame import FrameDecoder, FrameBytes, DEFAULT_MAX_FRAME, FD_FRAME, encode_frame
+from tigr_wire.envelope import Session, EnvResult, ROLE_COORDINATOR, parse_envelope
+
+DOC: str = '{"protocol_major":1,"protocol_minor":0,"kind":"TASK_NACK","msg_id":"wmsg-42","reply_to":"msg-21","session_id":"session-5","worker_id":"worker-8","boot_id":"boot-1","request_id":"req-9","task_id":"task-code-2","attempt":1,"lease_id":"lease-13","fence":3,"body":{"error":{"code":"CAPABILITY_UNVERIFIED","category":"PLATFORM","detail":"feature.blocked","retryable_hint":false,"safe_message":"Việt \\u0001 x","related_ids":["lang.finalizers"]},"measured":{"weight_bytes":0,"lanes":0}}}'
+
+
+def once() -> int:
+    raw: list[u8] = str_bytes(DOC)
+    fb: FrameBytes = encode_frame(raw, DEFAULT_MAX_FRAME)
+    dec: FrameDecoder = FrameDecoder(DEFAULT_MAX_FRAME)
+    st: int = dec.feed(fb.data, 0, len(fb.data))
+    if st != FD_FRAME:
+        return 1
+    payload: list[u8] = dec.take()
+    sess: Session = Session(ROLE_COORDINATOR)
+    sess.established = True
+    er: EnvResult = parse_envelope(payload, sess)
+    if not er.err.ok():
+        return 2
+    cb: JBytes = canonical_bytes(er.env.body)
+    if not cb.err.ok():
+        return 3
+    bad: JResult = decode_text('{"a":1,"a":2}')
+    if bad.err.ok():
+        return 4
+    return 0
+
+
+def main() -> int:
+    n: int = 10
+    args: list[str] = sys.argv
+    if len(args) > 1:
+        n = int(args[1])
+    i: int = 0
+    while i < n:
+        r: int = once()
+        if r != 0:
+            print("iteration failed: " + str(r))
+            return 1
+        i += 1
+    print("iterations " + str(n))
+    return 0
+
+
+sys.exit(main())

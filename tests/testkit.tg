@@ -1,0 +1,42 @@
+# Minimal test helpers: count passes and failures, print each failure.
+import fs
+from tigr_wire.json import str_bytes, hex_bytes
+
+
+class Kit:
+    """Pass/fail counters for one test program."""
+    passed: int
+    failed: int
+
+    def __init__(self) -> None:
+        self.passed = 0
+        self.failed = 0
+
+    def check(self, name: str, ok: bool) -> None:
+        if ok:
+            self.passed += 1
+        else:
+            self.failed += 1
+            print("FAIL " + name)
+
+    def eq(self, name: str, got: str, want: str) -> None:
+        if got == want:
+            self.passed += 1
+        else:
+            self.failed += 1
+            print("FAIL " + name + ": got [" + got + "] want [" + want + "]")
+
+    def done(self, title: str) -> int:
+        print(title + ": " + str(self.passed) + " passed, " + str(self.failed) + " failed")
+        if self.failed == 0:
+            return 0
+        return 1
+
+
+def read_file_bytes(path: str) -> list[u8]:
+    """The bytes of a file as list[u8]."""
+    raw = fs.read_bytes(path)
+    out: list[u8] = []
+    for b in raw:
+        out.append(u8(b))
+    return out

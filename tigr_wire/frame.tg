@@ -1,0 +1,164 @@
+# tigr_wire.frame - control-frame framing (TANN wire.md section 1.1):
+#     frame := length:u32-big-endian || payload:UTF-8 JSON object
+# The length is checked against 1 <= length <= max_frame BEFORE any payload buffer exists.
+# FrameDecoder is sans-IO: feed it bytes from any transport; it never grows its payload
+# buffer past a length that passed the check.
+from tigr_wire.errors import WireError, no_error, wire_error
+
+DEFAULT_MAX_FRAME: int = 1048576
+HARD_MAX_FRAME: int = 4194304
+
+FD_NEED_MORE: int = 0
+FD_FRAME: int = 1
+FD_ERROR: int = 2
+
+
+def clamp_max_frame(requested: int) -> int:
+    """A negotiable max_frame_bytes: values above the 4 MiB hard cap are cut to it, and a
+    value below 1 gives the 1 MiB default."""
+    if requested < 1:
+        return DEFAULT_MAX_FRAME
+    if requested > HARD_MAX_FRAME:
+        return HARD_MAX_FRAME
+    return requested
+
+
+def frame_length(h0: int, h1: int, h2: int, h3: int) -> int:
+    """The u32 big-endian value of four header bytes, in a plain int (no u64 shifts)."""
+    return h0 * 16777216 + h1 * 65536 + h2 * 256 + h3
+
+
+def check_length(length: int, max_frame: int) -> WireError:
+    """MALFORMED/frame.empty for 0, MALFORMED/frame.too_large above `max_frame` (itself
+    capped at 4 MiB), otherwise no error. Call this before allocating the payload."""
+    limit: int = clamp_max_frame(max_frame)
+    if length < 1:
+        return wire_error("MALFORMED", "frame.empty")
+    if length > limit:
+        return wire_error("MALFORMED", "frame.too_large")
+    return no_error()
+
+
+def zero_bytes(n: int) -> list[u8]:
+    """A new list of `n` zero bytes. (`[u8(0)] * n` leaks its temporary on DaoMai 0.2.36.)"""
+    out: list[u8] = []
+    i: int = 0
+    while i < n:
+        out.append(u8(0))
+        i += 1
+    return out
+
+
+class FrameBytes:
+    """encode_frame result: `err.ok()` and `data` = header + payload."""
+    data: list[u8]
+    err: WireError
+
+    def __init__(self) -> None:
+        self.data = []
+        self.err = no_error()
+
+
+def encode_frame(payload: list[u8], max_frame: int) -> FrameBytes:
+    """The 4-byte big-endian length followed by `payload`. A payload that the receiver
+    would reject (empty or over `max_frame`) is refused here with the same error."""
+    r: FrameBytes = FrameBytes()
+    n: int = len(payload)
+    e: WireError = check_length(n, max_frame)
+    if not e.ok():
+        r.err = e
+        return r
+    r.data.append(u8((n // 16777216) % 256))
+    r.data.append(u8((n // 65536) % 256))
+    r.data.append(u8((n // 256) % 256))
+    r.data.append(u8(n % 256))
+    for b in payload:
+        r.data.append(b)
+    return r
+
+
+class FrameDecoder:
+    """Incremental frame reader. `feed(data, off, n)` consumes bytes and returns FD_FRAME
+    when a whole frame is ready (take it with `take()`), FD_NEED_MORE, or FD_ERROR with
+    `err` set. After an error the decoder stays failed: the connection must be closed.
+    The payload buffer is created only after the length check passed: after a rejected
+    header `want` is still -1 and `payload` is empty."""
+    max_frame: int
+    hdr: list[u8]
+    want: int
+    payload: list[u8]
+    have: int
+    state: int
+    err: WireError
+    used: int
+
+    def __init__(self, max_frame: int) -> None:
+        self.max_frame = clamp_max_frame(max_frame)
+        self.hdr = []
+        self.want = -1
+        self.payload = []
+        self.have = 0
+        self.state = FD_NEED_MORE
+        self.err = no_error()
+        self.used = 0
+
+    def feed(self, data: list[u8], off: int, n: int) -> int:
+        """Consume data[off:off+n] up to the end of the current frame; `consumed()` tells
+        how many bytes were used, so the rest can be fed again after `take()`."""
+        self.used = 0
+        if self.state == FD_ERROR:
+            return FD_ERROR
+        if self.state == FD_FRAME:
+            return FD_FRAME
+        i: int = off
+        end: int = off + n
+        while i < end:
+            if self.want < 0:
+                self.hdr.append(data[i])
+                i += 1
+                if len(self.hdr) == 4:
+                    length: int = frame_length(int(self.hdr[0]), int(self.hdr[1]), int(self.hdr[2]), int(self.hdr[3]))
+                    e: WireError = check_length(length, self.max_frame)
+                    if not e.ok():
+                        self.err = e
+                        self.state = FD_ERROR
+                        self.used = i - off
+                        return FD_ERROR
+                    self.want = length
+                    self.payload = zero_bytes(length)
+                    self.have = 0
+            else:
+                take: int = self.want - self.have
+                if take > end - i:
+                    take = end - i
+                k: int = 0
+                while k < take:
+                    self.payload[self.have + k] = data[i + k]
+                    k += 1
+                self.have += take
+                i += take
+            if self.want >= 0 and self.have == self.want:
+                self.state = FD_FRAME
+                self.used = i - off
+                return FD_FRAME
+        self.used = i - off
+        return FD_NEED_MORE
+
+    def consumed(self) -> int:
+        return self.used
+
+    def pending_bytes(self) -> int:
+        """Bytes of the frame in progress (header and payload) received so far."""
+        if self.want < 0:
+            return len(self.hdr)
+        return 4 + self.have
+
+    def take(self) -> list[u8]:
+        """The finished payload; the decoder is ready for the next frame."""
+        out: list[u8] = self.payload
+        self.payload = []
+        self.hdr = []
+        self.want = -1
+        self.have = 0
+        self.state = FD_NEED_MORE
+        return out

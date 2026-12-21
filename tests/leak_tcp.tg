@@ -1,0 +1,44 @@
+# Leak gate for the TCP path: N HEARTBEAT envelopes sent and received over one loopback
+# connection. Build with --mem-stats and compare `live` for two values of N.
+import sys
+from tigr_net import Conn, Listener, listen, dial
+from tigr_wire.frame import DEFAULT_MAX_FRAME
+from tigr_wire.envelope import Envelope, Session, EnvResult, ROLE_WORKER, ROLE_COORDINATOR
+from tigr_wire.tcp import RecvResult, send_envelope, recv_envelope, recv_frame
+from msgs import heartbeat
+
+
+def main() -> int:
+    n: int = 10
+    args: list[str] = sys.argv
+    if len(args) > 1:
+        n = int(args[1])
+    ln: Listener = listen("127.0.0.1:0", 4)
+    port: int = ln.addr().port
+    c: Conn = dial("127.0.0.1:" + str(port), 3000)
+    s: Conn = ln.accept()
+    wsess: Session = Session(ROLE_WORKER)
+    wsess.session_id = "s-1"
+    wsess.worker_id = "w-1"
+    csess: Session = Session(ROLE_COORDINATOR)
+    csess.established = True
+    csess.session_id = "s-1"
+    csess.worker_id = "w-1"
+    csess.boot_id = "b-1"
+    i: int = 0
+    while i < n:
+        hb: Envelope = heartbeat(wsess, i, "s-1", "b-1")
+        se = send_envelope(c, hb, DEFAULT_MAX_FRAME, 2000)
+        r: EnvResult = recv_envelope(s, csess, 2000)
+        if not r.err.ok():
+            print("iteration " + str(i) + ": " + r.err.text())
+            return 1
+        i += 1
+    c.close()
+    s.close()
+    ln.close()
+    print("iterations " + str(n))
+    return 0
+
+
+sys.exit(main())

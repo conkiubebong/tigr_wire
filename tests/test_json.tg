@@ -1,0 +1,172 @@
+# Strict decoding and canonical JSON (common.md section 5) with byte-exact expectations.
+# Run: daomai run tests/test_json.tg --path . --path tests
+import sys
+from testkit import Kit
+from tigr_wire.errors import WireError
+from tigr_wire.json import JVal, JResult, JBytes, JV_OBJ, JV_STR, decode_text, decode_object, decode_json, canonical_bytes, encode_bytes, bytes_text, hex_bytes, unhex, str_bytes, jv_obj, jv_int, jv_str, jv_set, jv_float, jv_arr, jv_push, MAX_DEPTH, MAX_COLLECTION
+
+
+def canon(text: str) -> str:
+    """canonical(decode(text)) as text, or ERR:<code/detail>."""
+    r: JResult = decode_text(text)
+    if not r.err.ok():
+        return "ERR:" + r.err.text()
+    cb: JBytes = canonical_bytes(r.val)
+    if not cb.err.ok():
+        return "ERR:" + cb.err.text()
+    return bytes_text(cb.data)
+
+
+def canon_hex(text: str) -> str:
+    r: JResult = decode_text(text)
+    if not r.err.ok():
+        return "ERR:" + r.err.text()
+    cb: JBytes = canonical_bytes(r.val)
+    if not cb.err.ok():
+        return "ERR:" + cb.err.text()
+    return hex_bytes(cb.data)
+
+
+def dec_err(data: list[u8]) -> str:
+    r: JResult = decode_object(data)
+    return r.err.text()
+
+
+def nest(n: int) -> str:
+    parts: list[str] = ["{\"a\":"]
+    i: int = 0
+    while i < n:
+        parts.append("[")
+        i += 1
+    i = 0
+    while i < n:
+        parts.append("]")
+        i += 1
+    parts.append("}")
+    return "".join(parts)
+
+
+def big_array(n: int) -> str:
+    parts: list[str] = ["{\"a\":["]
+    i: int = 0
+    while i < n:
+        if i > 0:
+            parts.append(",")
+        parts.append("1")
+        i += 1
+    parts.append("]}")
+    return "".join(parts)
+
+
+def main() -> int:
+    k: Kit = Kit()
+    # --- ordering, whitespace, nesting
+    k.eq("sort", canon('{"b":1,"a":2}'), '{"a":2,"b":1}')
+    k.eq("ws", canon(' \t\r\n{ "a" : [ 1 , 2 ] } \n'), '{"a":[1,2]}')
+    k.eq("nested", canon('{"b":{"d":1,"c":2},"a":[{"y":1,"x":2}],"e":[],"f":{}}'), '{"a":[{"x":2,"y":1}],"b":{"c":2,"d":1},"e":[],"f":{}}')
+    k.eq("bool", canon('{"t":true,"f":false}'), '{"f":false,"t":true}')
+    # keys by raw UTF-8 bytes: Z(5a) a(61) z(7a) e-acute(c3a9) U+FFFF(efbfbf) U+1F600(f09f9880).
+    # UTF-16 code-unit order would put U+1F600 (d83d) before U+FFFF; byte order does not.
+    k.eq("keysort-bytes", canon_hex('{"\\ud83d\\ude00":1,"\\uffff":2,"z":3,"Z":4,"\\u00e9":5,"a":6}'), "7b225a223a342c2261223a362c227a223a332c22c3a9223a352c22efbfbf223a322c22f09f9880223a317d")
+    k.eq("key-prefix", canon('{"ab":1,"a":2,"":3}'), '{"":3,"a":2,"ab":1}')
+    # --- integers
+    k.eq("ints", canon('{"a":-12,"b":0,"c":9007199254740991,"d":-9007199254740991}'), '{"a":-12,"b":0,"c":9007199254740991,"d":-9007199254740991}')
+    k.eq("int-over", canon('{"a":9007199254740992}'), "ERR:MALFORMED/int.range")
+    k.eq("int-under", canon('{"a":-9007199254740992}'), "ERR:MALFORMED/int.range")
+    k.eq("int-17digits", canon('{"a":12345678901234567}'), "ERR:MALFORMED/int.range")
+    k.eq("int-neg-zero", canon('{"a":-0}'), "ERR:MALFORMED/int.negative_zero")
+    k.eq("int-leading-zero", canon('{"a":01}'), "ERR:MALFORMED/json.syntax")
+    k.eq("int-plus", canon('{"a":+1}'), "ERR:MALFORMED/json.syntax")
+    # --- floats: parsed, never canonical
+    k.eq("float-canonical", canon('{"x":1.5}'), "ERR:MALFORMED/canonical.float")
+    k.eq("float-exp-canonical", canon('{"x":1e3}'), "ERR:MALFORMED/canonical.float")
+    k.eq("float-neg-zero", canon('{"x":-0.0}'), "ERR:MALFORMED/canonical.float")
+    k.eq("float-inf", canon('{"x":1e999}'), "ERR:MALFORMED/float.nonfinite")
+    k.eq("float-bad", canon('{"x":1.}'), "ERR:MALFORMED/json.syntax")
+    fr: JResult = decode_text('{"x":0.62,"a":[1e-7]}')
+    fb: JBytes = encode_bytes(fr.val)
+    k.eq("float-encode", bytes_text(fb.data), '{"a":[1e-7],"x":0.62}')
+    bf: JVal = jv_obj()
+    nan: float = float("nan")
+    fv: JVal = jv_float(nan)
+    jv_set(bf, "x", fv)
+    fe: JBytes = encode_bytes(bf)
+    k.eq("float-nan-encode", fe.err.text(), "MALFORMED/float.nonfinite")
+    # --- strings
+    k.eq("slash", canon('{"s":"a\\/b/c"}'), '{"s":"a/b/c"}')
+    k.eq("short-escapes", canon('{"s":"\\u0041\\n\\t\\r\\b\\f\\"\\\\"}'), '{"s":"A\\n\\t\\r\\b\\f\\"\\\\"}')
+    # U+001F and U+0000 as \u00XX lowercase; U+007F is raw (only U+0000-U+001F are escaped)
+    k.eq("ctl-escapes", canon_hex('{"s":"\\u001F\\u0000\\u007f\\u000b"}'), "7b2273223a225c75303031665c75303030307f5c7530303062227d")
+    # non-ASCII raw UTF-8, from an escape and from raw input alike (Vietnamese diacritics)
+    k.eq("vi-escaped", canon_hex('{"v":"Vi\\u1ec7t"}'), "7b2276223a225669e1bb8774227d")
+    k.eq("vi-raw", canon_hex('{"v":"Việt"}'), "7b2276223a225669e1bb8774227d")
+    k.eq("supplementary", canon_hex('{"e":"\\uD83D\\uDE00"}'), "7b2265223a22f09f9880227d")
+    k.eq("lone-high", canon('{"s":"\\ud800"}'), "ERR:MALFORMED/json.syntax")
+    k.eq("lone-low", canon('{"s":"\\udc00x"}'), "ERR:MALFORMED/json.syntax")
+    k.eq("bad-escape", canon('{"s":"\\x"}'), "ERR:MALFORMED/json.syntax")
+    k.eq("short-u", canon('{"s":"\\u12"}'), "ERR:MALFORMED/json.syntax")
+    raw_ctl: list[u8] = str_bytes('{"s":"a')
+    raw_ctl.append(u8(10))
+    tail: list[u8] = str_bytes('b"}')
+    for t in tail:
+        raw_ctl.append(t)
+    k.eq("raw-control", dec_err(raw_ctl), "MALFORMED/json.syntax")
+    # --- strict decoding errors
+    k.eq("dup-top", canon('{"a":1,"a":2}'), "ERR:MALFORMED/json.duplicate_key")
+    k.eq("dup-nested", canon('{"a":{"x":1,"x":2}}'), "ERR:MALFORMED/json.duplicate_key")
+    k.eq("dup-in-array", canon('{"a":[{"x":1,"x":1}]}'), "ERR:MALFORMED/json.duplicate_key")
+    k.eq("dup-after-unescape", canon('{"a":1,"\\u0061":2}'), "ERR:MALFORMED/json.duplicate_key")
+    k.eq("trailing", canon('{"a":1} x'), "ERR:MALFORMED/json.trailing")
+    k.eq("trailing-2nd", canon('{"a":1}{}'), "ERR:MALFORMED/json.trailing")
+    k.eq("not-object-arr", canon('[1]'), "ERR:MALFORMED/json.not_object")
+    k.eq("not-object-str", canon('"x"'), "ERR:MALFORMED/json.not_object")
+    k.eq("null", canon('{"a":null}'), "ERR:MALFORMED/json.null")
+    k.eq("empty", canon(''), "ERR:MALFORMED/json.syntax")
+    k.eq("unclosed", canon('{"a":1'), "ERR:MALFORMED/json.syntax")
+    k.eq("trailing-comma", canon('{"a":1,}'), "ERR:MALFORMED/json.syntax")
+    k.eq("depth-32", canon(nest(31)), nest(31))
+    k.eq("depth-33", canon(nest(32)), "ERR:MALFORMED/json.depth")
+    k.eq("coll-4096", canon(big_array(4096)), big_array(4096))
+    k.eq("coll-4097", canon(big_array(4097)), "ERR:MALFORMED/json.collection")
+    bad: list[u8] = unhex("7b2261223a22ff227d")
+    k.eq("utf8-ff", dec_err(bad), "MALFORMED/json.utf8")
+    overlong: list[u8] = unhex("7b2261223a22c0af227d")
+    k.eq("utf8-overlong", dec_err(overlong), "MALFORMED/json.utf8")
+    surr: list[u8] = unhex("7b2261223a22eda080227d")
+    k.eq("utf8-surrogate", dec_err(surr), "MALFORMED/json.utf8")
+    trunc: list[u8] = unhex("7b2261223a22e1bb227d")
+    k.eq("utf8-truncated", dec_err(trunc), "MALFORMED/json.utf8")
+    # --- U+0000 survives decode and encode
+    k.eq("nul-roundtrip", canon_hex('{"s":"a\\u0000b"}'), "7b2273223a22615c753030303062227d")
+    # --- builder: duplicates and range refused by the encoder
+    o: JVal = jv_obj()
+    one: JVal = jv_int(1)
+    two: JVal = jv_int(2)
+    o.keys.append("k")
+    o.items.append(one)
+    o.keys.append("k")
+    o.items.append(two)
+    ob: JBytes = canonical_bytes(o)
+    k.eq("builder-dup", ob.err.text(), "MALFORMED/json.duplicate_key")
+    o2: JVal = jv_obj()
+    huge: JVal = jv_int(9007199254740992)
+    jv_set(o2, "n", huge)
+    ob2: JBytes = canonical_bytes(o2)
+    k.eq("builder-range", ob2.err.text(), "MALFORMED/int.range")
+    o3: JVal = jv_obj()
+    s3: JVal = jv_str("é\"\n")
+    jv_set(o3, "z", s3)
+    arr: JVal = jv_arr()
+    i3: JVal = jv_int(-5)
+    jv_push(arr, i3)
+    jv_set(o3, "a", arr)
+    ob3: JBytes = canonical_bytes(o3)
+    k.eq("builder", bytes_text(ob3.data), '{"a":[-5],"z":"é\\"\\n"}')
+    # --- idempotence: canonical(decode(canonical(x))) == canonical(x)
+    once: str = canon('{"z":{"b":[true,{"y":"\\u00e9","x":-1}],"a":"\\t"},"m":0}')
+    twice: str = canon(once)
+    k.eq("idempotent", twice, once)
+    return k.done("test_json")
+
+
+sys.exit(main())

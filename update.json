@@ -1,0 +1,25 @@
+{
+  "name": "tigr_wire",
+  "description": "TANN v1 control-plane wire format: strict JSON, canonical JSON, u32 big-endian framing with size caps checked before allocation, the closed Envelope, version negotiation and session checks.",
+  "summary": "Strict bounded JSON decoder, canonical JSON encoder (sorted UTF-8 keys, minimal escapes, no floats), length-prefixed frames, TANN v1 envelope validation, plus TCP (tigr_net) and mutual-TLS (tigr_tls) frame transports.",
+  "domain": "networking",
+  "use_when": "Use it to send and receive TANN/TigrClusterAI v1 control messages, or to compute digests over canonical JSON (manifest_digest, idempotency_digest).",
+  "keywords": [
+    "canonical json",
+    "framing",
+    "length prefix",
+    "envelope",
+    "protocol",
+    "digest",
+    "cluster",
+    "wire"
+  ],
+  "latest": "v0.1.0",
+  "versions": {},
+  "imports": [
+    "tigr_wire"
+  ],
+  "verified_targets": [
+    "windows-x64"
+  ]
+}

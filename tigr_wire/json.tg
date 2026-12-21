@@ -1,0 +1,832 @@
+# tigr_wire.json - strict, bounded JSON decoding and canonical JSON encoding for the TANN v1
+# wire contract (common.md sections 1 and 5, wire.md section 1.1).
+#
+# Decoding works on raw bytes and reports the contract's MALFORMED details:
+#   json.utf8, json.duplicate_key, json.trailing, json.not_object, json.depth, json.syntax,
+#   json.collection, json.null, int.range, int.negative_zero, float.nonfinite.
+# Encoding writes UTF-8 bytes. `canonical_bytes` follows common.md section 5 exactly: keys
+# sorted by raw UTF-8 bytes, no whitespace, shortest integers, the minimal escape set with
+# lowercase \u00XX, raw non-ASCII, `/` unescaped, and no floats (MALFORMED/canonical.float).
+# `encode_bytes` is the same writer for non-hashed messages, where a float is written as the
+# finite token it was parsed from (or str() of a built value).
+from tigr_wire.errors import WireError, no_error, wire_error
+
+JV_NONE: int = -1
+JV_BOOL: int = 1
+JV_INT: int = 2
+JV_FLOAT: int = 3
+JV_STR: int = 4
+JV_ARR: int = 5
+JV_OBJ: int = 6
+
+MAX_DEPTH: int = 32
+MAX_COLLECTION: int = 4096
+INT_MAX: int = 9007199254740991
+
+_HEX: str = "0123456789abcdef"
+
+
+class JVal:
+    """One JSON value. `kind` is a JV_* constant; JV_NONE marks an absent member.
+    `s` holds a string value, or the token of a float. Object members keep input order in
+    `keys` and `items`; duplicate keys never survive decoding."""
+    kind: int
+    b: bool
+    i: int
+    f: float
+    s: str
+    items: list[JVal]
+    keys: list[str]
+
+    def __init__(self, kind: int) -> None:
+        self.kind = kind
+        self.b = False
+        self.i = 0
+        self.f = 0.0
+        self.s = ""
+        self.items = []
+        self.keys = []
+
+
+class JResult:
+    """Decoding result: `err.ok()` is True and `val` is the value, or `err` says why not."""
+    val: JVal
+    err: WireError
+
+    def __init__(self, val: JVal, err: WireError) -> None:
+        self.val = val
+        self.err = err
+
+
+class JBytes:
+    """Encoding result: `err.ok()` is True and `data` holds the UTF-8 bytes."""
+    data: list[u8]
+    err: WireError
+
+    def __init__(self) -> None:
+        self.data = []
+        self.err = no_error()
+
+
+# ------------------------------------------------------------------ builders ---
+
+def jv_none() -> JVal:
+    """The absent value returned by jv_get for a missing member."""
+    return JVal(JV_NONE)
+
+
+def jv_bool(b: bool) -> JVal:
+    v: JVal = JVal(JV_BOOL)
+    v.b = b
+    return v
+
+
+def jv_int(i: int) -> JVal:
+    """An integer. The encoder rejects values outside +-(2^53-1) with MALFORMED/int.range."""
+    v: JVal = JVal(JV_INT)
+    v.i = i
+    return v
+
+
+def jv_float(x: float) -> JVal:
+    """A float for non-hashed fields (scores, rates). NaN and infinities are rejected by
+    the encoder with MALFORMED/float.nonfinite."""
+    v: JVal = JVal(JV_FLOAT)
+    v.f = x
+    v.s = str(x)
+    return v
+
+
+def jv_str(s: str) -> JVal:
+    v: JVal = JVal(JV_STR)
+    v.s = s
+    return v
+
+
+def jv_arr() -> JVal:
+    return JVal(JV_ARR)
+
+
+def jv_obj() -> JVal:
+    return JVal(JV_OBJ)
+
+
+def jv_push(arr: JVal, v: JVal) -> None:
+    """Append `v` to the array `arr`."""
+    arr.items.append(v)
+
+
+def jv_find(obj: JVal, key: str) -> int:
+    """Index of member `key` in `obj`, or -1."""
+    if obj.kind != JV_OBJ:
+        return -1
+    i: int = 0
+    n: int = len(obj.keys)
+    while i < n:
+        if obj.keys[i] == key:
+            return i
+        i += 1
+    return -1
+
+
+def jv_set(obj: JVal, key: str, v: JVal) -> None:
+    """Add member `key`, or replace its value."""
+    at: int = jv_find(obj, key)
+    if at >= 0:
+        obj.items[at] = v
+        return
+    obj.keys.append(key)
+    obj.items.append(v)
+
+
+def jv_get(obj: JVal, key: str) -> JVal:
+    """Member `key` of `obj`, or a JV_NONE value."""
+    at: int = jv_find(obj, key)
+    if at < 0:
+        return jv_none()
+    return obj.items[at]
+
+
+def jv_has(obj: JVal, key: str) -> bool:
+    return jv_find(obj, key) >= 0
+
+
+def jv_without(obj: JVal, drop: list[str]) -> JVal:
+    """A shallow copy of object `obj` without the members named in `drop` (for digests
+    computed over an object minus some fields)."""
+    out: JVal = jv_obj()
+    i: int = 0
+    while i < len(obj.keys):
+        k: str = obj.keys[i]
+        skip: bool = False
+        for d in drop:
+            if d == k:
+                skip = True
+        if not skip:
+            out.keys.append(k)
+            out.items.append(obj.items[i])
+        i += 1
+    return out
+
+
+# ------------------------------------------------------------------ helpers ---
+
+def str_bytes(s: str) -> list[u8]:
+    """The UTF-8 bytes of `s` (no terminator; an embedded U+0000 is kept)."""
+    z: list[u8] = s.encode_utf8z()
+    n: int = len(z) - 1
+    return z[0:n]
+
+
+def bytes_text(data: list[u8]) -> str:
+    """Valid UTF-8 bytes to str. U+0000 is kept: decode_utf8 alone stops at a NUL byte."""
+    has_nul: bool = False
+    for b in data:
+        if int(b) == 0:
+            has_nul = True
+    if not has_nul:
+        return data.decode_utf8()
+    parts: list[str] = []
+    start: int = 0
+    i: int = 0
+    n: int = len(data)
+    while i < n:
+        if int(data[i]) == 0:
+            seg: list[u8] = data[start:i]
+            parts.append(seg.decode_utf8())
+            parts.append(chr(0))
+            start = i + 1
+        i += 1
+    last: list[u8] = data[start:n]
+    parts.append(last.decode_utf8())
+    return "".join(parts)
+
+
+def utf8_valid(data: list[u8], start: int, end: int) -> bool:
+    """Strict UTF-8 (no overlongs, no surrogates, nothing above U+10FFFF)."""
+    i: int = start
+    while i < end:
+        b: int = int(data[i])
+        if b < 128:
+            i += 1
+        elif b >= 194 and b <= 223:
+            if i + 1 >= end or (int(data[i + 1]) & 192) != 128:
+                return False
+            i += 2
+        elif b >= 224 and b <= 239:
+            if i + 2 >= end:
+                return False
+            b1: int = int(data[i + 1])
+            b2: int = int(data[i + 2])
+            if (b1 & 192) != 128 or (b2 & 192) != 128:
+                return False
+            if b == 224 and b1 < 160:
+                return False
+            if b == 237 and b1 > 159:
+                return False
+            i += 3
+        elif b >= 240 and b <= 244:
+            if i + 3 >= end:
+                return False
+            c1: int = int(data[i + 1])
+            c2: int = int(data[i + 2])
+            c3: int = int(data[i + 3])
+            if (c1 & 192) != 128 or (c2 & 192) != 128 or (c3 & 192) != 128:
+                return False
+            if b == 240 and c1 < 144:
+                return False
+            if b == 244 and c1 > 143:
+                return False
+            i += 4
+        else:
+            return False
+    return True
+
+
+def _put_cp(out: list[u8], cp: int) -> None:
+    if cp < 128:
+        out.append(u8(cp))
+    elif cp < 2048:
+        out.append(u8(192 | (cp >> 6)))
+        out.append(u8(128 | (cp & 63)))
+    elif cp < 65536:
+        out.append(u8(224 | (cp >> 12)))
+        out.append(u8(128 | ((cp >> 6) & 63)))
+        out.append(u8(128 | (cp & 63)))
+    else:
+        out.append(u8(240 | (cp >> 18)))
+        out.append(u8(128 | ((cp >> 12) & 63)))
+        out.append(u8(128 | ((cp >> 6) & 63)))
+        out.append(u8(128 | (cp & 63)))
+
+
+def _hexval(c: int) -> int:
+    if c >= 48 and c <= 57:
+        return c - 48
+    if c >= 97 and c <= 102:
+        return c - 87
+    if c >= 65 and c <= 70:
+        return c - 55
+    return -1
+
+
+def _is_finite(x: float) -> bool:
+    return x == x and x - x == 0.0
+
+
+# ------------------------------------------------------------------ decoder ---
+
+class JParser:
+    """Recursive-descent parser over bytes. The first error wins and stops parsing."""
+    data: list[u8]
+    pos: int
+    n: int
+    code: str
+    detail: str
+    max_depth: int
+    max_coll: int
+
+    def __init__(self, data: list[u8], max_depth: int, max_coll: int) -> None:
+        self.data = data
+        self.pos = 0
+        self.n = len(data)
+        self.code = ""
+        self.detail = ""
+        self.max_depth = max_depth
+        self.max_coll = max_coll
+
+    def fail(self, detail: str) -> JVal:
+        if self.code == "":
+            self.code = "MALFORMED"
+            self.detail = detail
+        return jv_none()
+
+    def skip_ws(self) -> None:
+        while self.pos < self.n:
+            c: int = int(self.data[self.pos])
+            if c == 32 or c == 9 or c == 10 or c == 13:
+                self.pos += 1
+            else:
+                return
+
+    def peek(self) -> int:
+        if self.pos >= self.n:
+            return -1
+        return int(self.data[self.pos])
+
+    def parse_value(self, depth: int) -> JVal:
+        self.skip_ws()
+        c: int = self.peek()
+        if c == 123:
+            return self.parse_object(depth + 1)
+        if c == 91:
+            return self.parse_array(depth + 1)
+        if c == 34:
+            s: str = self.parse_string()
+            if self.code != "":
+                return jv_none()
+            return jv_str(s)
+        if c == 116:
+            return self.parse_word("true", 1)
+        if c == 102:
+            return self.parse_word("false", 0)
+        if c == 110:
+            r: JVal = self.parse_word("null", 2)
+            if self.code != "":
+                return r
+            return self.fail("json.null")
+        if c == 45 or (c >= 48 and c <= 57):
+            return self.parse_number()
+        return self.fail("json.syntax")
+
+    def parse_word(self, word: str, which: int) -> JVal:
+        w: list[u8] = str_bytes(word)
+        k: int = 0
+        while k < len(w):
+            if self.pos + k >= self.n or int(self.data[self.pos + k]) != int(w[k]):
+                return self.fail("json.syntax")
+            k += 1
+        self.pos += len(w)
+        if which == 1:
+            return jv_bool(True)
+        if which == 0:
+            return jv_bool(False)
+        return jv_none()
+
+    def parse_number(self) -> JVal:
+        start: int = self.pos
+        neg: bool = False
+        if self.peek() == 45:
+            neg = True
+            self.pos += 1
+        c: int = self.peek()
+        if c < 48 or c > 57:
+            return self.fail("json.syntax")
+        int_start: int = self.pos
+        if c == 48:
+            self.pos += 1
+            d: int = self.peek()
+            if d >= 48 and d <= 57:
+                return self.fail("json.syntax")
+        else:
+            while self.peek() >= 48 and self.peek() <= 57:
+                self.pos += 1
+        int_end: int = self.pos
+        is_float: bool = False
+        if self.peek() == 46:
+            is_float = True
+            self.pos += 1
+            if self.peek() < 48 or self.peek() > 57:
+                return self.fail("json.syntax")
+            while self.peek() >= 48 and self.peek() <= 57:
+                self.pos += 1
+        if self.peek() == 101 or self.peek() == 69:
+            is_float = True
+            self.pos += 1
+            if self.peek() == 43 or self.peek() == 45:
+                self.pos += 1
+            if self.peek() < 48 or self.peek() > 57:
+                return self.fail("json.syntax")
+            while self.peek() >= 48 and self.peek() <= 57:
+                self.pos += 1
+        tok_bytes: list[u8] = self.data[start:self.pos]
+        tok: str = tok_bytes.decode_utf8()
+        if is_float:
+            x: float = float(tok)
+            if not _is_finite(x):
+                return self.fail("float.nonfinite")
+            v: JVal = JVal(JV_FLOAT)
+            v.f = x
+            v.s = tok
+            return v
+        if int_end - int_start > 16:
+            return self.fail("int.range")
+        val: int = 0
+        k: int = int_start
+        while k < int_end:
+            val = val * 10 + (int(self.data[k]) - 48)
+            k += 1
+        if val > INT_MAX:
+            return self.fail("int.range")
+        if neg:
+            if val == 0:
+                return self.fail("int.negative_zero")
+            val = 0 - val
+        return jv_int(val)
+
+    def parse_string(self) -> str:
+        """At an opening quote: the decoded string; sets an error on bad input."""
+        self.pos += 1
+        out: list[u8] = []
+        while True:
+            if self.pos >= self.n:
+                self.fail("json.syntax")
+                return ""
+            c: int = int(self.data[self.pos])
+            if c == 34:
+                self.pos += 1
+                return bytes_text(out)
+            if c < 32:
+                self.fail("json.syntax")
+                return ""
+            if c != 92:
+                out.append(self.data[self.pos])
+                self.pos += 1
+                continue
+            self.pos += 1
+            if self.pos >= self.n:
+                self.fail("json.syntax")
+                return ""
+            e: int = int(self.data[self.pos])
+            self.pos += 1
+            if e == 34:
+                out.append(u8(34))
+            elif e == 92:
+                out.append(u8(92))
+            elif e == 47:
+                out.append(u8(47))
+            elif e == 98:
+                out.append(u8(8))
+            elif e == 102:
+                out.append(u8(12))
+            elif e == 110:
+                out.append(u8(10))
+            elif e == 114:
+                out.append(u8(13))
+            elif e == 116:
+                out.append(u8(9))
+            elif e == 117:
+                cp: int = self.read_hex4()
+                if cp < 0:
+                    self.fail("json.syntax")
+                    return ""
+                if cp >= 56320 and cp <= 57343:
+                    self.fail("json.syntax")
+                    return ""
+                if cp >= 55296 and cp <= 56319:
+                    if self.pos + 1 >= self.n or int(self.data[self.pos]) != 92 or int(self.data[self.pos + 1]) != 117:
+                        self.fail("json.syntax")
+                        return ""
+                    self.pos += 2
+                    lo: int = self.read_hex4()
+                    if lo < 56320 or lo > 57343:
+                        self.fail("json.syntax")
+                        return ""
+                    cp = 65536 + ((cp - 55296) << 10) + (lo - 56320)
+                _put_cp(out, cp)
+            else:
+                self.fail("json.syntax")
+                return ""
+        return ""
+
+    def read_hex4(self) -> int:
+        if self.pos + 4 > self.n:
+            return -1
+        v: int = 0
+        k: int = 0
+        while k < 4:
+            h: int = _hexval(int(self.data[self.pos + k]))
+            if h < 0:
+                return -1
+            v = v * 16 + h
+            k += 1
+        self.pos += 4
+        return v
+
+    def parse_array(self, depth: int) -> JVal:
+        if depth > self.max_depth:
+            return self.fail("json.depth")
+        self.pos += 1
+        arr: JVal = jv_arr()
+        self.skip_ws()
+        if self.peek() == 93:
+            self.pos += 1
+            return arr
+        while True:
+            item: JVal = self.parse_value(depth)
+            if self.code != "":
+                return arr
+            arr.items.append(item)
+            if len(arr.items) > self.max_coll:
+                return self.fail("json.collection")
+            self.skip_ws()
+            c: int = self.peek()
+            if c == 44:
+                self.pos += 1
+            elif c == 93:
+                self.pos += 1
+                return arr
+            else:
+                return self.fail("json.syntax")
+        return arr
+
+    def parse_object(self, depth: int) -> JVal:
+        if depth > self.max_depth:
+            return self.fail("json.depth")
+        self.pos += 1
+        obj: JVal = jv_obj()
+        seen: dict[str, int] = {}
+        self.skip_ws()
+        if self.peek() == 125:
+            self.pos += 1
+            return obj
+        while True:
+            self.skip_ws()
+            if self.peek() != 34:
+                return self.fail("json.syntax")
+            key: str = self.parse_string()
+            if self.code != "":
+                return obj
+            if key in seen:
+                return self.fail("json.duplicate_key")
+            seen[key] = 1
+            self.skip_ws()
+            if self.peek() != 58:
+                return self.fail("json.syntax")
+            self.pos += 1
+            item: JVal = self.parse_value(depth)
+            if self.code != "":
+                return obj
+            obj.keys.append(key)
+            obj.items.append(item)
+            if len(obj.keys) > self.max_coll:
+                return self.fail("json.collection")
+            self.skip_ws()
+            c: int = self.peek()
+            if c == 44:
+                self.pos += 1
+            elif c == 125:
+                self.pos += 1
+                return obj
+            else:
+                return self.fail("json.syntax")
+        return obj
+
+
+def decode_json(data: list[u8], max_depth: int, max_coll: int) -> JResult:
+    """Decode one JSON value from all of `data`, strictly: UTF-8 first (json.utf8), then the
+    grammar, duplicate keys at every level, depth, collection sizes, the v1 integer range and
+    finite floats, then nothing but whitespace after the value (json.trailing). `null` is
+    rejected (json.null): v1 never sends it."""
+    if not utf8_valid(data, 0, len(data)):
+        bad: JVal = jv_none()
+        e: WireError = wire_error("MALFORMED", "json.utf8")
+        return JResult(bad, e)
+    p: JParser = JParser(data, max_depth, max_coll)
+    v: JVal = p.parse_value(0)
+    if p.code == "":
+        p.skip_ws()
+        if p.pos != p.n:
+            p.fail("json.trailing")
+    if p.code != "":
+        bad2: JVal = jv_none()
+        e2: WireError = wire_error(p.code, p.detail)
+        return JResult(bad2, e2)
+    ok: WireError = no_error()
+    return JResult(v, ok)
+
+
+def decode_object(data: list[u8]) -> JResult:
+    """decode_json with the v1 limits (depth 32, 4096 elements) and a top-level object
+    required (json.not_object)."""
+    r: JResult = decode_json(data, MAX_DEPTH, MAX_COLLECTION)
+    if r.err.ok() and r.val.kind != JV_OBJ:
+        bad: JVal = jv_none()
+        e: WireError = wire_error("MALFORMED", "json.not_object")
+        return JResult(bad, e)
+    return r
+
+
+def decode_text(text: str) -> JResult:
+    """decode_object of the UTF-8 bytes of `text`."""
+    b: list[u8] = str_bytes(text)
+    return decode_object(b)
+
+
+# ------------------------------------------------------------------ encoder ---
+
+def _put_str(out: list[u8], s: str) -> None:
+    out.append(u8(34))
+    b: list[u8] = str_bytes(s)
+    for x in b:
+        c: int = int(x)
+        if c == 34:
+            out.append(u8(92))
+            out.append(u8(34))
+        elif c == 92:
+            out.append(u8(92))
+            out.append(u8(92))
+        elif c < 32:
+            out.append(u8(92))
+            if c == 8:
+                out.append(u8(98))
+            elif c == 12:
+                out.append(u8(102))
+            elif c == 10:
+                out.append(u8(110))
+            elif c == 13:
+                out.append(u8(114))
+            elif c == 9:
+                out.append(u8(116))
+            else:
+                out.append(u8(117))
+                out.append(u8(48))
+                out.append(u8(48))
+                out.append(u8(ord(_HEX[c // 16])))
+                out.append(u8(ord(_HEX[c % 16])))
+        else:
+            out.append(x)
+    out.append(u8(34))
+
+
+def _put_ascii(out: list[u8], s: str) -> None:
+    b: list[u8] = str_bytes(s)
+    for x in b:
+        out.append(x)
+
+
+def bytes_less(a: list[u8], b: list[u8]) -> bool:
+    """Byte-wise lexicographic a < b."""
+    n: int = len(a)
+    if len(b) < n:
+        n = len(b)
+    i: int = 0
+    while i < n:
+        x: int = int(a[i])
+        y: int = int(b[i])
+        if x != y:
+            return x < y
+        i += 1
+    return len(a) < len(b)
+
+
+def bytes_equal(a: list[u8], b: list[u8]) -> bool:
+    if len(a) != len(b):
+        return False
+    i: int = 0
+    while i < len(a):
+        if int(a[i]) != int(b[i]):
+            return False
+        i += 1
+    return True
+
+
+def sorted_member_order(obj: JVal) -> list[int]:
+    """Member indexes of `obj` in ascending raw-UTF-8-byte key order (stable)."""
+    kb: list[list[u8]] = []
+    for k in obj.keys:
+        kbk: list[u8] = str_bytes(k)
+        kb.append(kbk)
+    order: list[int] = []
+    n: int = len(obj.keys)
+    i: int = 0
+    while i < n:
+        order.append(i)
+        i += 1
+    # merge sort, bottom-up: objects may hold up to 4096 members
+    width: int = 1
+    tmp: list[int] = []
+    t0: int = 0
+    while t0 < n:
+        tmp.append(0)
+        t0 += 1
+    while width < n:
+        lo: int = 0
+        while lo < n:
+            mid: int = lo + width
+            if mid > n:
+                mid = n
+            hi: int = lo + 2 * width
+            if hi > n:
+                hi = n
+            a: int = lo
+            b: int = mid
+            k2: int = lo
+            while k2 < hi:
+                if a < mid and (b >= hi or not bytes_less(kb[order[b]], kb[order[a]])):
+                    tmp[k2] = order[a]
+                    a += 1
+                else:
+                    tmp[k2] = order[b]
+                    b += 1
+                k2 += 1
+            lo = hi
+        j: int = 0
+        while j < n:
+            order[j] = tmp[j]
+            j += 1
+        width = width * 2
+    return order
+
+
+def _encode(v: JVal, out: list[u8], canonical: bool, depth: int) -> WireError:
+    k: int = v.kind
+    if k == JV_INT:
+        if v.i > INT_MAX or v.i < 0 - INT_MAX:
+            return wire_error("MALFORMED", "int.range")
+        _put_ascii(out, str(v.i))
+        return no_error()
+    if k == JV_STR:
+        _put_str(out, v.s)
+        return no_error()
+    if k == JV_BOOL:
+        if v.b:
+            _put_ascii(out, "true")
+        else:
+            _put_ascii(out, "false")
+        return no_error()
+    if k == JV_FLOAT:
+        if canonical:
+            return wire_error("MALFORMED", "canonical.float")
+        if not _is_finite(v.f):
+            return wire_error("MALFORMED", "float.nonfinite")
+        _put_ascii(out, v.s)
+        return no_error()
+    if k == JV_ARR:
+        if depth + 1 > MAX_DEPTH:
+            return wire_error("MALFORMED", "json.depth")
+        if len(v.items) > MAX_COLLECTION:
+            return wire_error("MALFORMED", "json.collection")
+        out.append(u8(91))
+        i: int = 0
+        while i < len(v.items):
+            if i > 0:
+                out.append(u8(44))
+            e: WireError = _encode(v.items[i], out, canonical, depth + 1)
+            if not e.ok():
+                return e
+            i += 1
+        out.append(u8(93))
+        return no_error()
+    if k == JV_OBJ:
+        if depth + 1 > MAX_DEPTH:
+            return wire_error("MALFORMED", "json.depth")
+        if len(v.keys) > MAX_COLLECTION:
+            return wire_error("MALFORMED", "json.collection")
+        order: list[int] = sorted_member_order(v)
+        out.append(u8(123))
+        prev: list[u8] = []
+        j: int = 0
+        while j < len(order):
+            idx: int = order[j]
+            kb: list[u8] = str_bytes(v.keys[idx])
+            if j > 0:
+                if bytes_equal(prev, kb):
+                    return wire_error("MALFORMED", "json.duplicate_key")
+                out.append(u8(44))
+            _put_str(out, v.keys[idx])
+            out.append(u8(58))
+            e2: WireError = _encode(v.items[idx], out, canonical, depth + 1)
+            if not e2.ok():
+                return e2
+            prev = kb
+            j += 1
+        out.append(u8(125))
+        return no_error()
+    return wire_error("MALFORMED", "json.null")
+
+
+def canonical_bytes(v: JVal) -> JBytes:
+    """canonical(v) per common.md section 5. Fails with MALFORMED/canonical.float when any
+    float is present, and with MALFORMED int.range / json.duplicate_key / json.depth /
+    json.collection for values the wire cannot carry."""
+    r: JBytes = JBytes()
+    r.err = _encode(v, r.data, True, 0)
+    if not r.err.ok():
+        r.data = []
+    return r
+
+
+def encode_bytes(v: JVal) -> JBytes:
+    """Compact JSON with sorted keys, the canonical escapes and finite floats allowed: the
+    form used for envelope payloads."""
+    r: JBytes = JBytes()
+    r.err = _encode(v, r.data, False, 0)
+    if not r.err.ok():
+        r.data = []
+    return r
+
+
+def hex_bytes(data: list[u8]) -> str:
+    """Lowercase hex of `data` (for test output)."""
+    parts: list[str] = []
+    for b in data:
+        x: int = int(b)
+        parts.append(_HEX[x // 16])
+        parts.append(_HEX[x % 16])
+    return "".join(parts)
+
+
+def unhex(text: str) -> list[u8]:
+    """Bytes of a lowercase or uppercase hex string; stops at the first non-hex pair."""
+    out: list[u8] = []
+    b: list[u8] = str_bytes(text)
+    i: int = 0
+    while i + 1 < len(b):
+        h: int = _hexval(int(b[i]))
+        l: int = _hexval(int(b[i + 1]))
+        if h < 0 or l < 0:
+            return out
+        out.append(u8(h * 16 + l))
+        i += 2
+    return out

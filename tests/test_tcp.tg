@@ -1,0 +1,135 @@
+# Real loopback TCP through tigr_net: HELLO / HELLO_ACK / HEARTBEAT in dev_loopback mode,
+# a fixture frame sent byte-exact, a hostile length prefix, a short read and an early EOF.
+# Run: daomai run --path . --path tests --path <tigr_net checkout> tests/test_tcp.tg
+import sys
+from testkit import Kit
+from tigr_net import Conn, Listener, listen, dial, now_ms
+from tigr_wire.errors import WireError
+from tigr_wire.json import JVal, jv_obj, jv_int, jv_str, jv_set, jv_get, jv_arr, unhex, hex_bytes
+from tigr_wire.frame import DEFAULT_MAX_FRAME, FrameBytes
+from tigr_wire.envelope import Envelope, Session, EnvResult, VersionPick, ROLE_WORKER, ROLE_COORDINATOR, negotiate_hello, encode_envelope, parse_envelope
+from msgs import version_obj, put_str, put_int, hello, hello_ack, heartbeat
+from tigr_wire.tcp import RecvResult, peer_is_loopback, send_envelope, send_frame_bytes, recv_frame, recv_envelope
+
+
+def pair(ln: Listener) -> list[Conn]:
+    port: int = ln.addr().port
+    c: Conn = dial("127.0.0.1:" + str(port), 3000)
+    s: Conn = ln.accept()
+    out: list[Conn] = [c, s]
+    return out
+
+
+def main() -> int:
+    k: Kit = Kit()
+    ln: Listener = listen("127.0.0.1:0", 8)
+    k.check("listen", ln.err == 0)
+    cs: list[Conn] = pair(ln)
+    client: Conn = cs[0]
+    server: Conn = cs[1]
+    k.check("dial+accept", client.err == 0 and server.err == 0)
+    k.check("dev_loopback peer is loopback", peer_is_loopback(server))
+    # --- handshake: worker -> HELLO, coordinator -> HELLO_ACK, worker -> HEARTBEAT
+    wsess: Session = Session(ROLE_WORKER)
+    csess: Session = Session(ROLE_COORDINATOR)
+    h: Envelope = hello("boot-77", 1, 1)
+    k.eq("send HELLO", send_envelope(client, h, DEFAULT_MAX_FRAME, 2000).text(), "ok")
+    hr: EnvResult = recv_envelope(server, csess, 2000)
+    k.eq("coordinator accepts HELLO", hr.err.text(), "ok")
+    pick: VersionPick = negotiate_hello(hr.env.body)
+    k.check("negotiated 1.0", pick.err.ok() and pick.major == 1 and pick.minor == 0)
+    csess.session_id = "session-lo-1"
+    csess.worker_id = "worker-lo-1"
+    csess.boot_id = hr.env.ids.boot_id
+    csess.coordinator_epoch = 9
+    csess.security_mode = "dev_loopback"
+    ack: Envelope = hello_ack(hr.env.ids.msg_id, csess, pick)
+    k.eq("send HELLO_ACK", send_envelope(server, ack, DEFAULT_MAX_FRAME, 2000).text(), "ok")
+    csess.established = True
+    ar: EnvResult = recv_envelope(client, wsess, 2000)
+    k.eq("worker accepts HELLO_ACK", ar.err.text(), "ok")
+    k.eq("security_mode", jv_get(ar.env.body, "security_mode").s, "dev_loopback")
+    wsess.session_id = ar.env.ids.session_id
+    wsess.worker_id = ar.env.ids.worker_id
+    wsess.boot_id = "boot-77"
+    wsess.coordinator_epoch = ar.env.ids.coordinator_epoch
+    wsess.established = True
+    hb: Envelope = heartbeat(wsess, 1, wsess.session_id, "boot-77")
+    send_envelope(client, hb, DEFAULT_MAX_FRAME, 2000)
+    hbr: EnvResult = recv_envelope(server, csess, 2000)
+    k.eq("coordinator accepts HEARTBEAT in session", hbr.err.text(), "ok")
+    # session identity is enforced
+    hb2: Envelope = heartbeat(wsess, 2, "session-other", "boot-77")
+    send_envelope(client, hb2, DEFAULT_MAX_FRAME, 2000)
+    r2: EnvResult = recv_envelope(server, csess, 2000)
+    k.eq("wrong session_id", r2.err.text(), "PERMISSION/session.mismatch")
+    hb3: Envelope = heartbeat(wsess, 3, wsess.session_id, "boot-78")
+    send_envelope(client, hb3, DEFAULT_MAX_FRAME, 2000)
+    r3: EnvResult = recv_envelope(server, csess, 2000)
+    k.eq("changed boot_id", r3.err.text(), "LEASE_STALE/boot.changed")
+    # a second HELLO inside an established session is refused
+    h2: Envelope = hello("boot-77", 1, 1)
+    send_envelope(client, h2, DEFAULT_MAX_FRAME, 2000)
+    r4: EnvResult = recv_envelope(server, csess, 2000)
+    k.eq("HELLO after HELLO_ACK", r4.err.text(), "PERMISSION/session.established")
+    # unknown-major-only HELLO negotiates nothing
+    h3: Envelope = hello("boot-90", 2, 3)
+    p3: VersionPick = negotiate_hello(h3.body)
+    k.eq("HELLO 2.0..3.0 vs 1.0", p3.err.text(), "UNSUPPORTED/protocol.major")
+    # --- fixture vector 1 over the socket, byte-exact
+    v1: list[u8] = unhex("000000077b2261223a317d")
+    send_frame_bytes(client, v1, 2000)
+    rf: RecvResult = recv_frame(server, DEFAULT_MAX_FRAME, 2000)
+    k.check("vector 1 payload received byte-exact", rf.err.ok() and hex_bytes(rf.payload) == "7b2261223a317d")
+    pr: EnvResult = parse_envelope(rf.payload, csess)
+    k.eq("vector 1 envelope", pr.err.text(), "MALFORMED/field.missing")
+    client.close()
+    server.close()
+    # --- hostile length prefix: rejected at the header, no 4 GiB buffer, no waiting
+    cs2: list[Conn] = pair(ln)
+    hostile: list[u8] = unhex("ffffffff")
+    send_frame_bytes(cs2[0], hostile, 2000)
+    t0: int = now_ms()
+    rh: RecvResult = recv_frame(cs2[1], DEFAULT_MAX_FRAME, 5000)
+    dt: int = now_ms() - t0
+    k.eq("ffffffff over TCP", rh.err.text(), "MALFORMED/frame.too_large")
+    k.check("rejected after 4 bytes, close, no payload", rh.got == 4 and rh.close and len(rh.payload) == 0)
+    k.check("rejected without waiting for payload (<1000 ms)", dt < 1000)
+    print("hostile ffffffff rejected in " + str(dt) + " ms, bytes read " + str(rh.got))
+    over: list[u8] = unhex("00100001")
+    send_frame_bytes(cs2[0], over, 2000)
+    ro: RecvResult = recv_frame(cs2[1], DEFAULT_MAX_FRAME, 5000)
+    k.eq("1 MiB + 1 over TCP", ro.err.text(), "MALFORMED/frame.too_large")
+    cs2[0].close()
+    cs2[1].close()
+    # --- frame-short-read: 2 of 16 payload bytes, then silence -> timeout, never parsed
+    cs3: list[Conn] = pair(ln)
+    short: list[u8] = unhex("000000107b7d")
+    send_frame_bytes(cs3[0], short, 2000)
+    t1: int = now_ms()
+    rs: RecvResult = recv_frame(cs3[1], DEFAULT_MAX_FRAME, 300)
+    dt2: int = now_ms() - t1
+    k.eq("short read", rs.err.text(), "TIMEOUT/deadline")
+    k.check("short read: 6 bytes seen, close, nothing parsed", rs.got == 6 and rs.close and len(rs.payload) == 0)
+    print("short read timed out after " + str(dt2) + " ms with " + str(rs.got) + " bytes")
+    cs3[0].close()
+    cs3[1].close()
+    # --- EOF inside the header
+    cs4: list[Conn] = pair(ln)
+    two: list[u8] = unhex("0000")
+    send_frame_bytes(cs4[0], two, 2000)
+    cs4[0].close()
+    re: RecvResult = recv_frame(cs4[1], DEFAULT_MAX_FRAME, 2000)
+    k.eq("EOF mid-header", re.err.text(), "TRANSPORT/conn.eof")
+    cs4[1].close()
+    # --- the sender refuses a frame the receiver's limit would reject
+    big: Envelope = heartbeat(wsess, 4, wsess.session_id, "boot-77")
+    pad: JVal = jv_str("x" * 2000)
+    jv_set(big.body, "note", pad)
+    fb: FrameBytes = encode_envelope(big, 1024)
+    k.eq("encode over negotiated 1 KiB", fb.err.text(), "MALFORMED/frame.too_large")
+    ln.close()
+    return k.done("test_tcp")
+
+
+sys.exit(main())

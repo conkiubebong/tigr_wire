@@ -1,0 +1,79 @@
+# Envelope builders shared by the transport tests.
+from tigr_wire.json import JVal, jv_obj, jv_int, jv_str, jv_set, jv_arr
+from tigr_wire.envelope import Envelope, Session, VersionPick
+
+
+def version_obj(major: int, minor: int) -> JVal:
+    o: JVal = jv_obj()
+    a: JVal = jv_int(major)
+    jv_set(o, "major", a)
+    b: JVal = jv_int(minor)
+    jv_set(o, "minor", b)
+    return o
+
+
+def put_str(o: JVal, k: str, v: str) -> None:
+    s: JVal = jv_str(v)
+    jv_set(o, k, s)
+
+
+def put_int(o: JVal, k: str, v: int) -> None:
+    s: JVal = jv_int(v)
+    jv_set(o, k, s)
+
+
+def hello(boot: str, min_major: int, max_major: int) -> Envelope:
+    env: Envelope = Envelope("HELLO")
+    env.ids.msg_id = "wmsg-1"
+    env.ids.boot_id = boot
+    b: JVal = env.body
+    lo: JVal = version_obj(min_major, 0)
+    jv_set(b, "protocol_min", lo)
+    hi: JVal = version_obj(max_major, 0)
+    jv_set(b, "protocol_max", hi)
+    put_str(b, "enrollment_id", "enroll-loopback-test")
+    put_str(b, "boot_id", boot)
+    put_str(b, "client_nonce", "nonce-1")
+    cap: JVal = jv_obj()
+    put_str(cap, "schema", "tann.capability.report/1")
+    jv_set(b, "capability", cap)
+    return env
+
+
+def hello_ack(reply_to: str, sess: Session, pick: VersionPick) -> Envelope:
+    env: Envelope = Envelope("HELLO_ACK")
+    env.ids.msg_id = "msg-1"
+    env.ids.reply_to = reply_to
+    env.ids.session_id = sess.session_id
+    env.ids.worker_id = sess.worker_id
+    env.ids.boot_id = sess.boot_id
+    env.ids.coordinator_epoch = sess.coordinator_epoch
+    b: JVal = env.body
+    sel: JVal = version_obj(pick.major, pick.minor)
+    jv_set(b, "selected", sel)
+    put_str(b, "session_id", sess.session_id)
+    put_str(b, "config_version", "cfg-1")
+    put_int(b, "heartbeat_interval_ms", 3000)
+    put_int(b, "coordinator_epoch", sess.coordinator_epoch)
+    lim: JVal = jv_obj()
+    put_int(lim, "max_frame_bytes", sess.max_frame)
+    put_int(lim, "max_nesting", 32)
+    put_int(lim, "max_collection", 4096)
+    put_int(lim, "max_result_bytes", 262144)
+    jv_set(b, "limits", lim)
+    put_str(b, "security_mode", sess.security_mode)
+    return env
+
+
+def heartbeat(sess: Session, seq: int, session_id: str, boot: str) -> Envelope:
+    env: Envelope = Envelope("HEARTBEAT")
+    env.ids.msg_id = "wmsg-" + str(seq + 10)
+    env.ids.session_id = session_id
+    env.ids.worker_id = sess.worker_id
+    env.ids.boot_id = boot
+    b: JVal = env.body
+    put_int(b, "report_seq", seq)
+    act: JVal = jv_arr()
+    jv_set(b, "active", act)
+    put_str(b, "health", "ok")
+    return env

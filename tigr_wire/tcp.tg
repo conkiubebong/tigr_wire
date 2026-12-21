@@ -1,0 +1,99 @@
+# tigr_wire.tcp - frames and envelopes over a tigr_net TCP Conn.
+# Plain TCP has no authentication, so it is only for `dev_loopback` sessions: use
+# `peer_is_loopback` and refuse anything else (wire.md section 1.2).
+# Platforms: those of tigr_net (update.json: windows-x64, linux-x64).
+from tigr_net import Conn, NET_E_TIMEOUT, NET_E_EOF, err_name
+from tigr_wire.errors import WireError, no_error, wire_error
+from tigr_wire.frame import FrameBytes, check_length, frame_length, zero_bytes, clamp_max_frame
+from tigr_wire.envelope import Envelope, Session, EnvResult, encode_envelope, parse_envelope
+
+
+class RecvResult:
+    """recv_frame result: `err.ok()` and `payload`, or the failure. `close` is True when the
+    connection must be closed (every framing and transport failure)."""
+    payload: list[u8]
+    err: WireError
+    close: bool
+    got: int
+
+    def __init__(self) -> None:
+        self.payload = []
+        self.err = no_error()
+        self.close = False
+        self.got = 0
+
+
+def _net_error(code: int) -> WireError:
+    if code == -NET_E_TIMEOUT:
+        return wire_error("TIMEOUT", "deadline")
+    if code == -NET_E_EOF:
+        return wire_error("TRANSPORT", "conn.eof")
+    return wire_error("TRANSPORT", "conn." + err_name(code).lower())
+
+
+def peer_is_loopback(conn: Conn) -> bool:
+    """True when the connected peer is a loopback address (127.0.0.0/8 or ::1)."""
+    a = conn.remote_addr()
+    if not a.is_valid():
+        return False
+    return a.ip.is_loopback()
+
+
+def send_frame_bytes(conn: Conn, frame: list[u8], timeout_ms: int) -> WireError:
+    """Write an already encoded frame within `timeout_ms`."""
+    conn.set_write_deadline(timeout_ms)
+    r: int = conn.write(frame, 0, len(frame))
+    if r < 0:
+        return _net_error(r)
+    return no_error()
+
+
+def send_envelope(conn: Conn, env: Envelope, max_frame: int, timeout_ms: int) -> WireError:
+    """Encode `env` as one frame and write it within `timeout_ms`."""
+    fb: FrameBytes = encode_envelope(env, max_frame)
+    if not fb.err.ok():
+        return fb.err
+    return send_frame_bytes(conn, fb.data, timeout_ms)
+
+
+def recv_frame(conn: Conn, max_frame: int, timeout_ms: int) -> RecvResult:
+    """Read one frame. One deadline covers the whole frame, so a peer that trickles bytes
+    cannot extend it. The 4-byte length is checked against `max_frame` (capped at 4 MiB)
+    before the payload buffer is created; a partial frame is never parsed."""
+    r: RecvResult = RecvResult()
+    conn.set_read_deadline(timeout_ms)
+    hdr: list[u8] = [u8(0), u8(0), u8(0), u8(0)]
+    n: int = conn.read_full(hdr, 0, 4)
+    if n < 0:
+        r.got = conn.count
+        r.err = _net_error(n)
+        r.close = True
+        return r
+    length: int = frame_length(int(hdr[0]), int(hdr[1]), int(hdr[2]), int(hdr[3]))
+    e: WireError = check_length(length, max_frame)
+    if not e.ok():
+        r.got = 4
+        r.err = e
+        r.close = True
+        return r
+    buf: list[u8] = zero_bytes(length)
+    m: int = conn.read_full(buf, 0, length)
+    if m < 0:
+        r.got = 4 + conn.count
+        r.err = _net_error(m)
+        r.close = True
+        return r
+    r.got = 4 + length
+    r.payload = buf
+    return r
+
+
+def recv_envelope(conn: Conn, sess: Session, timeout_ms: int) -> EnvResult:
+    """recv_frame with the session's negotiated limit, then parse_envelope."""
+    rr: RecvResult = recv_frame(conn, sess.max_frame, timeout_ms)
+    if not rr.err.ok():
+        er: EnvResult = EnvResult()
+        er.err = rr.err
+        er.close = True
+        return er
+    return parse_envelope(rr.payload, sess)

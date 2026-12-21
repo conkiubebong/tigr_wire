@@ -1,0 +1,804 @@
+# tigr_wire.envelope - the closed v1 Envelope, protocol version negotiation, session identity
+# and the validation order of TANN wire.md section 2:
+#     frame -> JSON -> envelope shape -> version -> session/role authorization
+#           -> lease fields (task kinds) -> body schema
+# The first failure wins. Roles come from the authenticated connection (`Session`), never
+# from message text: no body field is ever interpreted as an instruction or as a credential.
+from tigr_wire.errors import WireError, no_error, wire_error, is_known_code, is_known_category, category_of
+from tigr_wire.json import JVal, JResult, JBytes, JV_NONE, JV_BOOL, JV_INT, JV_FLOAT, JV_STR, JV_ARR, JV_OBJ, decode_object, encode_bytes, jv_obj, jv_int, jv_str, jv_bool, jv_arr, jv_set, jv_get, jv_has, jv_push, str_bytes
+from tigr_wire.frame import FrameBytes, encode_frame, DEFAULT_MAX_FRAME, HARD_MAX_FRAME
+
+PROTOCOL_MAJOR: int = 1
+PROTOCOL_MINOR: int = 0
+CONTRACT_SET: str = "1.0.0"
+
+ROLE_WORKER: str = "worker"
+ROLE_COORDINATOR: str = "coordinator"
+
+MESSAGE_KINDS: list[str] = ["HELLO", "HELLO_ACK", "HELLO_REJECT", "HEARTBEAT", "HEARTBEAT_ACK", "TASK_OFFER", "TASK_ACK", "TASK_NACK", "TASK_PROGRESS", "TASK_RESULT", "RESULT_ACK", "TASK_CANCEL", "CANCEL_ACK", "LEASE_RENEW", "CONTEXT_GET", "CONTEXT_REPLY", "MODEL_PREPARE", "MODEL_STATE", "MODEL_EVICT", "GOODBYE", "ERROR"]
+# wire.md section 3: a worker must never send these.
+WORKER_FORBIDDEN: list[str] = ["TASK_OFFER", "LEASE_RENEW", "TASK_CANCEL", "MODEL_PREPARE", "MODEL_EVICT", "HELLO_ACK"]
+# The draft's direction table (worker -> coordinator only): a coordinator never sends these.
+COORDINATOR_FORBIDDEN: list[str] = ["HELLO", "HEARTBEAT", "TASK_ACK", "TASK_NACK", "TASK_PROGRESS", "TASK_RESULT", "CANCEL_ACK", "CONTEXT_GET", "MODEL_STATE"]
+TASK_KINDS: list[str] = ["TASK_OFFER", "TASK_ACK", "TASK_NACK", "TASK_PROGRESS", "TASK_RESULT", "RESULT_ACK", "TASK_CANCEL", "CANCEL_ACK", "LEASE_RENEW"]
+REPLY_KINDS: list[str] = ["HELLO_ACK", "HELLO_REJECT", "HEARTBEAT_ACK", "TASK_ACK", "TASK_NACK", "RESULT_ACK", "CANCEL_ACK", "CONTEXT_REPLY", "ERROR"]
+MODEL_KINDS: list[str] = ["MODEL_PREPARE", "MODEL_EVICT"]
+ENVELOPE_FIELDS: list[str] = ["protocol_major", "protocol_minor", "kind", "msg_id", "reply_to", "session_id", "worker_id", "boot_id", "coordinator_epoch", "request_id", "task_id", "attempt", "lease_id", "fence", "body", "sent_utc"]
+ERROR_FIELDS: list[str] = ["code", "category", "detail", "retryable_hint", "safe_message", "related_ids"]
+CLAIM_FIELDS: list[str] = ["status", "source", "evidence_ref", "artifact_sha256", "compiler_commit", "blocker", "observed_report_seq"]
+PROPOSAL_FIELDS: list[str] = ["reason_category", "requested_expert_label", "missing_knowledge", "context_refs", "estimated_cost"]
+TASK_DESCRIPTOR_REQUIRED: list[str] = ["type", "graph_revision", "depth", "context_snapshot_id", "dependencies", "allowed_context_refs", "model_id", "version", "weight_digest", "artifact_key", "backend_candidates", "required_features", "input_schema", "output_schema", "policy_profile", "budget", "reservation", "graph_limits", "pins", "placement", "ttl_ms", "coordinator_epoch", "idempotency_digest"]
+CACHE_STATES: list[str] = ["ABSENT", "DOWNLOADING", "COLD", "LOADING", "WARM", "HOT", "EVICTING", "ERROR"]
+
+
+def _in(x: str, xs: list[str]) -> bool:
+    for y in xs:
+        if y == x:
+            return True
+    return False
+
+
+def is_valid_id(s: str) -> bool:
+    """Id: 1-128 ASCII bytes from [A-Za-z0-9._:-] (common.md section 2)."""
+    b: list[u8] = str_bytes(s)
+    if len(b) < 1 or len(b) > 128:
+        return False
+    for x in b:
+        c: int = int(x)
+        ok: bool = (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 46 or c == 95 or c == 58 or c == 45
+        if not ok:
+            return False
+    return True
+
+
+def is_valid_digest(s: str) -> bool:
+    """Digest: exactly 64 lowercase hex characters."""
+    b: list[u8] = str_bytes(s)
+    if len(b) != 64:
+        return False
+    for x in b:
+        c: int = int(x)
+        if not ((c >= 48 and c <= 57) or (c >= 97 and c <= 102)):
+            return False
+    return True
+
+
+# ------------------------------------------------------------- in-process ---
+
+class EnvIds:
+    """Envelope identity and lease fields. Ids are "" and ints are -1 when absent."""
+    msg_id: str
+    reply_to: str
+    session_id: str
+    worker_id: str
+    boot_id: str
+    request_id: str
+    task_id: str
+    lease_id: str
+    protocol_major: int
+    protocol_minor: int
+    coordinator_epoch: int
+    attempt: int
+    fence: int
+    sent_utc: int
+
+    def __init__(self) -> None:
+        self.msg_id = ""
+        self.reply_to = ""
+        self.session_id = ""
+        self.worker_id = ""
+        self.boot_id = ""
+        self.request_id = ""
+        self.task_id = ""
+        self.lease_id = ""
+        self.protocol_major = PROTOCOL_MAJOR
+        self.protocol_minor = PROTOCOL_MINOR
+        self.coordinator_epoch = -1
+        self.attempt = -1
+        self.fence = -1
+        self.sent_utc = -1
+
+
+class Envelope:
+    """One control message: `kind`, the identity fields in `ids`, and the `body` object."""
+    kind: str
+    ids: EnvIds
+    body: JVal
+
+    def __init__(self, kind: str) -> None:
+        self.kind = kind
+        self.ids = EnvIds()
+        self.body = jv_obj()
+
+
+class Session:
+    """What this end knows about its connection. `self_role` is ours; the peer has the other
+    role, which the transport authenticated (TLS client certificate pin, or loopback in
+    dev mode): it is never read from a message. Empty identity strings and -1 mean "not
+    known yet", and the matching equality check is skipped."""
+    self_role: str
+    established: bool
+    session_id: str
+    worker_id: str
+    boot_id: str
+    coordinator_epoch: int
+    max_frame: int
+    minor: int
+    security_mode: str
+
+    def __init__(self, self_role: str) -> None:
+        self.self_role = self_role
+        self.established = False
+        self.session_id = ""
+        self.worker_id = ""
+        self.boot_id = ""
+        self.coordinator_epoch = -1
+        self.max_frame = DEFAULT_MAX_FRAME
+        self.minor = PROTOCOL_MINOR
+        self.security_mode = "dev_loopback"
+
+    def peer_role(self) -> str:
+        if self.self_role == ROLE_WORKER:
+            return ROLE_COORDINATOR
+        return ROLE_WORKER
+
+
+class EnvResult:
+    """parse/validate result: `err.ok()` and `env`, or the first failure. `msg_id` is the
+    offending message's id when it could be read, for an ERROR{reply_to} answer;
+    `close` is True for frame-level failures, after which the connection must close."""
+    env: Envelope
+    err: WireError
+    msg_id: str
+    close: bool
+
+    def __init__(self) -> None:
+        self.env = Envelope("")
+        self.err = no_error()
+        self.msg_id = ""
+        self.close = False
+
+
+class Chk:
+    """First-failure-wins accumulator used by the validators."""
+    code: str
+    detail: str
+
+    def __init__(self) -> None:
+        self.code = ""
+        self.detail = ""
+
+    def fail(self, code: str, detail: str) -> None:
+        if self.code == "":
+            self.code = code
+            self.detail = detail
+
+    def bad(self) -> bool:
+        return self.code != ""
+
+    def error(self) -> WireError:
+        if self.code == "":
+            return no_error()
+        return wire_error(self.code, self.detail)
+
+
+# ------------------------------------------------------------ field checks ---
+
+def _need(c: Chk, obj: JVal, key: str) -> JVal:
+    v: JVal = jv_get(obj, key)
+    if v.kind == JV_NONE:
+        c.fail("MALFORMED", "field.missing")
+    return v
+
+
+def _need_kind(c: Chk, obj: JVal, key: str, kind: int) -> JVal:
+    v: JVal = _need(c, obj, key)
+    if not c.bad() and v.kind != kind:
+        c.fail("MALFORMED", "field.type")
+    return v
+
+
+def _opt_kind(c: Chk, obj: JVal, key: str, kind: int) -> JVal:
+    v: JVal = jv_get(obj, key)
+    if v.kind != JV_NONE and v.kind != kind:
+        c.fail("MALFORMED", "field.type")
+    return v
+
+
+def _need_id(c: Chk, obj: JVal, key: str) -> str:
+    v: JVal = _need_kind(c, obj, key, JV_STR)
+    if c.bad():
+        return ""
+    if not is_valid_id(v.s):
+        c.fail("MALFORMED", "id.syntax")
+        return ""
+    return v.s
+
+
+def _opt_id(c: Chk, obj: JVal, key: str) -> str:
+    v: JVal = _opt_kind(c, obj, key, JV_STR)
+    if c.bad() or v.kind == JV_NONE:
+        return ""
+    if not is_valid_id(v.s):
+        c.fail("MALFORMED", "id.syntax")
+        return ""
+    return v.s
+
+
+def _opt_int(c: Chk, obj: JVal, key: str, lo: int) -> int:
+    v: JVal = _opt_kind(c, obj, key, JV_INT)
+    if c.bad() or v.kind == JV_NONE:
+        return -1
+    if v.i < lo:
+        c.fail("MALFORMED", "int.range")
+        return -1
+    return v.i
+
+
+def _need_int(c: Chk, obj: JVal, key: str, lo: int) -> int:
+    v: JVal = _need_kind(c, obj, key, JV_INT)
+    if c.bad():
+        return -1
+    if v.i < lo:
+        c.fail("MALFORMED", "int.range")
+        return -1
+    return v.i
+
+
+def _need_enum(c: Chk, obj: JVal, key: str, allowed: list[str]) -> str:
+    v: JVal = _need_kind(c, obj, key, JV_STR)
+    if c.bad():
+        return ""
+    if not _in(v.s, allowed):
+        c.fail("MALFORMED", "enum." + key)
+        return ""
+    return v.s
+
+
+def _str_max(c: Chk, v: JVal, max_bytes: int) -> None:
+    if c.bad() or v.kind != JV_STR:
+        return
+    b: list[u8] = str_bytes(v.s)
+    if len(b) > max_bytes:
+        c.fail("MALFORMED", "str.too_long")
+
+
+def _closed(c: Chk, obj: JVal, allowed: list[str], detail: str) -> None:
+    for k in obj.keys:
+        if not _in(k, allowed):
+            c.fail("MALFORMED", detail)
+            return
+
+
+# ---------------------------------------------------------- shared objects ---
+
+def check_error_object(c: Chk, e: JVal) -> None:
+    """Error (closed, common.md section 4): code, category fixed by a known code,
+    dotted detail <= 64 B, retryable_hint, safe_message <= 512 B, related_ids <= 8 Ids."""
+    if c.bad():
+        return
+    if e.kind != JV_OBJ:
+        c.fail("MALFORMED", "field.type")
+        return
+    _closed(c, e, ERROR_FIELDS, "error.unknown_field")
+    code: JVal = _need_kind(c, e, "code", JV_STR)
+    cat: JVal = _need_kind(c, e, "category", JV_STR)
+    det: JVal = _need_kind(c, e, "detail", JV_STR)
+    _need_kind(c, e, "retryable_hint", JV_BOOL)
+    msg: JVal = _need_kind(c, e, "safe_message", JV_STR)
+    if c.bad():
+        return
+    _str_max(c, det, 64)
+    _str_max(c, msg, 512)
+    if c.bad():
+        return
+    if is_known_code(code.s):
+        if category_of(code.s) != cat.s:
+            c.fail("MALFORMED", "error.category")
+            return
+    elif not is_known_category(cat.s):
+        # common.md 4.3: an unknown code with an unknown category maps to INTERNAL; the
+        # message itself is still well formed.
+        pass
+    rel: JVal = _opt_kind(c, e, "related_ids", JV_ARR)
+    if c.bad() or rel.kind == JV_NONE:
+        return
+    if len(rel.items) > 8:
+        c.fail("MALFORMED", "list.too_long")
+        return
+    for r in rel.items:
+        if r.kind != JV_STR or not is_valid_id(r.s):
+            c.fail("MALFORMED", "id.syntax")
+            return
+
+
+def validate_error_object(e: JVal) -> WireError:
+    """check_error_object as a standalone call."""
+    c: Chk = Chk()
+    check_error_object(c, e)
+    return c.error()
+
+
+def validate_claim(cl: JVal) -> WireError:
+    """Claim (closed, common.md section 3): VERIFIED/BUILD_ONLY need source=probe
+    (claim.source); each status's evidence fields are required (claim.no_evidence)."""
+    c: Chk = Chk()
+    if cl.kind != JV_OBJ:
+        return wire_error("MALFORMED", "field.type")
+    _closed(c, cl, CLAIM_FIELDS, "claim.unknown_field")
+    status_list: list[str] = ["VERIFIED", "BUILD_ONLY", "DECLARED", "NOT_PROBED", "BLOCKED", "FAILED", "UNSUPPORTED"]
+    source_list: list[str] = ["probe", "module_update_json", "catalog", "config", "policy"]
+    st: str = _need_enum(c, cl, "status", status_list)
+    src: str = _need_enum(c, cl, "source", source_list)
+    if c.bad():
+        return c.error()
+    if (st == "VERIFIED" or st == "BUILD_ONLY") and src != "probe":
+        return wire_error("MALFORMED", "claim.source")
+    needs_ev: bool = st == "VERIFIED" or st == "BUILD_ONLY" or st == "FAILED" or st == "BLOCKED"
+    if needs_ev and not jv_has(cl, "evidence_ref"):
+        return wire_error("MALFORMED", "claim.no_evidence")
+    if (st == "VERIFIED" or st == "BUILD_ONLY") and not jv_has(cl, "artifact_sha256"):
+        return wire_error("MALFORMED", "claim.no_evidence")
+    if (st == "VERIFIED" or st == "BUILD_ONLY" or st == "FAILED") and not jv_has(cl, "compiler_commit"):
+        return wire_error("MALFORMED", "claim.no_evidence")
+    if st == "BLOCKED" and not jv_has(cl, "blocker"):
+        return wire_error("MALFORMED", "claim.no_evidence")
+    sha: JVal = _opt_kind(c, cl, "artifact_sha256", JV_STR)
+    if not c.bad() and sha.kind == JV_STR and not is_valid_digest(sha.s):
+        c.fail("MALFORMED", "digest.syntax")
+    blk: JVal = _opt_kind(c, cl, "blocker", JV_STR)
+    _str_max(c, blk, 512)
+    _opt_kind(c, cl, "evidence_ref", JV_STR)
+    _opt_kind(c, cl, "compiler_commit", JV_STR)
+    _opt_int(c, cl, "observed_report_seq", 0)
+    return c.error()
+
+
+def check_expert_result(c: Chk, b: JVal) -> None:
+    """ExpertResult (task-lifecycle.md section 4). The safety rules run first: a PASS check
+    without evidence_ref (check.no_evidence) and a Proposal with any extra field
+    (proposal.unknown_field) are rejected before the presence of other fields is judged."""
+    checks: JVal = _opt_kind(c, b, "checks", JV_ARR)
+    if c.bad():
+        return
+    if checks.kind == JV_ARR:
+        for ck in checks.items:
+            if ck.kind != JV_OBJ:
+                c.fail("MALFORMED", "field.type")
+                return
+            stv: JVal = jv_get(ck, "status")
+            if stv.kind == JV_STR and stv.s == "PASS" and not jv_has(ck, "evidence_ref"):
+                c.fail("MALFORMED", "check.no_evidence")
+                return
+    props: JVal = _opt_kind(c, b, "proposals", JV_ARR)
+    if c.bad():
+        return
+    if props.kind == JV_ARR:
+        if len(props.items) > 4:
+            c.fail("MALFORMED", "proposal.too_many")
+            return
+        for p in props.items:
+            if p.kind != JV_OBJ:
+                c.fail("MALFORMED", "field.type")
+                return
+            _closed(c, p, PROPOSAL_FIELDS, "proposal.unknown_field")
+            if c.bad():
+                return
+            mk: JVal = jv_get(p, "missing_knowledge")
+            _str_max(c, mk, 1024)
+    status_list: list[str] = ["SUCCEEDED", "FAILED"]
+    st: str = _need_enum(c, b, "status", status_list)
+    _need_id(c, b, "result_schema")
+    _need_kind(c, b, "result_refs", JV_ARR)
+    _need_kind(c, b, "evidence_refs", JV_ARR)
+    _need_kind(c, b, "metrics", JV_OBJ)
+    _need_kind(c, b, "checks", JV_ARR)
+    _need_kind(c, b, "proposals", JV_ARR)
+    if c.bad():
+        return
+    if st == "FAILED":
+        err: JVal = _need(c, b, "error")
+        check_error_object(c, err)
+    else:
+        dg: JVal = _need_kind(c, b, "output_digest", JV_STR)
+        if not c.bad() and not is_valid_digest(dg.s):
+            c.fail("MALFORMED", "digest.syntax")
+        _need_kind(c, b, "versions", JV_OBJ)
+    conf: JVal = jv_get(b, "confidence")
+    if not c.bad() and conf.kind != JV_NONE:
+        if conf.kind != JV_FLOAT and conf.kind != JV_INT:
+            c.fail("MALFORMED", "field.type")
+        elif conf.kind == JV_FLOAT and (conf.f < 0.0 or conf.f > 1.0):
+            c.fail("MALFORMED", "float.range")
+
+
+def validate_expert_result(b: JVal) -> WireError:
+    c: Chk = Chk()
+    if b.kind != JV_OBJ:
+        return wire_error("MALFORMED", "field.type")
+    check_expert_result(c, b)
+    return c.error()
+
+
+# ------------------------------------------------------------------ bodies ---
+
+def _check_body(c: Chk, kind: str, b: JVal, env_epoch: int) -> None:
+    if kind == "HELLO":
+        _need_kind(c, b, "protocol_min", JV_OBJ)
+        _need_kind(c, b, "protocol_max", JV_OBJ)
+        _need_id(c, b, "enrollment_id")
+        _need_id(c, b, "boot_id")
+        _need_id(c, b, "client_nonce")
+        _need_kind(c, b, "capability", JV_OBJ)
+    elif kind == "HELLO_ACK":
+        _need_kind(c, b, "selected", JV_OBJ)
+        _need_id(c, b, "session_id")
+        _need_kind(c, b, "config_version", JV_STR)
+        _need_int(c, b, "heartbeat_interval_ms", 1)
+        _need_int(c, b, "coordinator_epoch", 0)
+        lim: JVal = _need_kind(c, b, "limits", JV_OBJ)
+        modes: list[str] = ["tls_mutual", "dev_loopback"]
+        _need_enum(c, b, "security_mode", modes)
+        if not c.bad():
+            mf: int = _need_int(c, lim, "max_frame_bytes", 1)
+            if not c.bad() and mf > HARD_MAX_FRAME:
+                c.fail("MALFORMED", "frame.limit")
+    elif kind == "HELLO_REJECT" or kind == "ERROR" or kind == "TASK_NACK":
+        e: JVal = _need(c, b, "error")
+        check_error_object(c, e)
+        if kind == "TASK_NACK":
+            _need_kind(c, b, "measured", JV_OBJ)
+    elif kind == "HEARTBEAT":
+        _need_int(c, b, "report_seq", 0)
+        _need_kind(c, b, "active", JV_ARR)
+        health: list[str] = ["ok", "degraded", "draining"]
+        _need_enum(c, b, "health", health)
+    elif kind == "HEARTBEAT_ACK":
+        _need_kind(c, b, "renew", JV_ARR)
+        _need_kind(c, b, "quarantine", JV_BOOL)
+        qr: JVal = jv_get(b, "quarantine_reason")
+        if qr.kind != JV_NONE:
+            check_error_object(c, qr)
+    elif kind == "TASK_OFFER":
+        for f in TASK_DESCRIPTOR_REQUIRED:
+            _need(c, b, f)
+        if c.bad():
+            return
+        types: list[str] = ["ROUTE", "RETRIEVE", "EXPERT_INFER", "COMPOSE", "VERIFY", "POLICY_GATE"]
+        _need_enum(c, b, "type", types)
+        _need_int(c, b, "depth", 0)
+        wd: JVal = _need_kind(c, b, "weight_digest", JV_STR)
+        idg: JVal = _need_kind(c, b, "idempotency_digest", JV_STR)
+        if not c.bad() and (not is_valid_digest(wd.s) or not is_valid_digest(idg.s)):
+            c.fail("MALFORMED", "digest.syntax")
+        _need_kind(c, b, "artifact_key", JV_OBJ)
+        bep: int = _need_int(c, b, "coordinator_epoch", 0)
+        if not c.bad() and bep != env_epoch:
+            c.fail("LEASE_STALE", "epoch.mismatch")
+    elif kind == "TASK_ACK":
+        _need_id(c, b, "selected_backend_id")
+        _need_kind(c, b, "selected_artifact_key", JV_OBJ)
+        _need_kind(c, b, "reservation_measured", JV_OBJ)
+        _need_int(c, b, "start_budget_ms", 0)
+    elif kind == "TASK_PROGRESS":
+        phases: list[str] = ["LOADING", "PREFILL", "DECODE", "POST", "CANCELLING"]
+        _need_enum(c, b, "phase", phases)
+        _need_kind(c, b, "consumed", JV_OBJ)
+    elif kind == "TASK_RESULT":
+        check_expert_result(c, b)
+    elif kind == "RESULT_ACK":
+        disp: list[str] = ["ACCEPTED", "DUPLICATE", "STALE"]
+        _need_enum(c, b, "disposition", disp)
+    elif kind == "TASK_CANCEL":
+        r: JVal = _need(c, b, "reason")
+        check_error_object(c, r)
+        _need_int(c, b, "cancel_deadline_ms", 0)
+    elif kind == "CANCEL_ACK":
+        states: list[str] = ["OFFERED", "ACKED", "RUNNING", "CANCELLING", "TERMINAL_REPORTED", "CLOSED"]
+        _need_enum(c, b, "state_at_ack", states)
+    elif kind == "LEASE_RENEW":
+        _need_id(c, b, "lease_id")
+        _need_int(c, b, "fence", 0)
+        _need_int(c, b, "ttl_ms", 1)
+    elif kind == "MODEL_PREPARE":
+        _need_kind(c, b, "artifact_key", JV_OBJ)
+        _need_id(c, b, "backend_id")
+        _need_int(c, b, "ttl_ms", 1)
+        _need_int(c, b, "reserved_bytes", 0)
+        tgt: list[str] = ["COLD", "WARM"]
+        _need_enum(c, b, "target_state", tgt)
+    elif kind == "MODEL_STATE":
+        _need_kind(c, b, "artifact_key", JV_OBJ)
+        st: str = _need_enum(c, b, "state", CACHE_STATES)
+        _need_kind(c, b, "measured", JV_OBJ)
+        if not c.bad() and st == "ERROR":
+            me: JVal = _need(c, b, "error")
+            check_error_object(c, me)
+            _need_int(c, b, "retry_after_ms", 0)
+    elif kind == "MODEL_EVICT":
+        _need_kind(c, b, "artifact_key", JV_OBJ)
+        _need_int(c, b, "expected_reservation_generation", 0)
+    elif kind == "GOODBYE":
+        rs: JVal = _need_kind(c, b, "reason", JV_OBJ)
+        if not c.bad() and jv_has(rs, "category"):
+            check_error_object(c, rs)
+        elif not c.bad():
+            # the short drain form {code:"CANCELLED", detail:"drain"}
+            rc: JVal = _need_kind(c, rs, "code", JV_STR)
+            _need_kind(c, rs, "detail", JV_STR)
+            if not c.bad() and rc.s != "CANCELLED":
+                c.fail("MALFORMED", "goodbye.reason")
+        _need_int(c, b, "coordinator_epoch", 0)
+    # CONTEXT_GET / CONTEXT_REPLY: "as in the draft"; the draft gives no field names, so
+    # only the generic object rules apply until the contract names them.
+
+
+# -------------------------------------------------------------- validation ---
+
+def validate_envelope(obj: JVal, sess: Session) -> EnvResult:
+    """Run the wire.md section 2 order (after JSON) on a decoded object received from the
+    peer described by `sess`."""
+    r: EnvResult = EnvResult()
+    c: Chk = Chk()
+    peer: str = sess.peer_role()
+    # -- envelope shape (closed object, field types, always-required fields)
+    mid: JVal = jv_get(obj, "msg_id")
+    if mid.kind == JV_STR and is_valid_id(mid.s):
+        r.msg_id = mid.s
+    # missing mandatory fields are reported before unknown ones (frames.json vector
+    # frame-ok-minimal-object expects field.missing for {"a":1})
+    major: int = _need_int(c, obj, "protocol_major", 0)
+    minor: int = _need_int(c, obj, "protocol_minor", 0)
+    kv: JVal = _need_kind(c, obj, "kind", JV_STR)
+    ids: EnvIds = EnvIds()
+    ids.msg_id = _need_id(c, obj, "msg_id")
+    _need_kind(c, obj, "body", JV_OBJ)
+    _closed(c, obj, ENVELOPE_FIELDS, "envelope.unknown_field")
+    ids.reply_to = _opt_id(c, obj, "reply_to")
+    ids.session_id = _opt_id(c, obj, "session_id")
+    ids.worker_id = _opt_id(c, obj, "worker_id")
+    ids.boot_id = _opt_id(c, obj, "boot_id")
+    ids.request_id = _opt_id(c, obj, "request_id")
+    ids.task_id = _opt_id(c, obj, "task_id")
+    ids.lease_id = _opt_id(c, obj, "lease_id")
+    ids.coordinator_epoch = _opt_int(c, obj, "coordinator_epoch", 0)
+    ids.attempt = _opt_int(c, obj, "attempt", 1)
+    ids.fence = _opt_int(c, obj, "fence", 0)
+    ids.sent_utc = _opt_int(c, obj, "sent_utc", 0)
+    if c.bad():
+        r.err = c.error()
+        return r
+    kind: str = kv.s
+    if not _in(kind, MESSAGE_KINDS):
+        # a newer minor may add kinds (common.md 6): those are UNSUPPORTED, not broken
+        if major == PROTOCOL_MAJOR and minor > PROTOCOL_MINOR:
+            r.err = wire_error("UNSUPPORTED", "kind.unknown")
+        else:
+            r.err = wire_error("MALFORMED", "kind.unknown")
+        return r
+    # -- version
+    if major != PROTOCOL_MAJOR:
+        r.err = wire_error("UNSUPPORTED", "protocol.major")
+        return r
+    ids.protocol_major = major
+    ids.protocol_minor = minor
+    # -- session / role authorization
+    if peer == ROLE_WORKER and _in(kind, WORKER_FORBIDDEN):
+        r.err = wire_error("PERMISSION", "role")
+        return r
+    if peer == ROLE_COORDINATOR and _in(kind, COORDINATOR_FORBIDDEN):
+        r.err = wire_error("PERMISSION", "role")
+        return r
+    handshake: bool = kind == "HELLO" or kind == "HELLO_ACK" or kind == "HELLO_REJECT" or kind == "ERROR" or kind == "GOODBYE"
+    if not sess.established and not handshake:
+        r.err = wire_error("PERMISSION", "session.not_established")
+        return r
+    if sess.established and (kind == "HELLO" or kind == "HELLO_ACK"):
+        r.err = wire_error("PERMISSION", "session.established")
+        return r
+    if _in(kind, REPLY_KINDS) and ids.reply_to == "":
+        r.err = wire_error("MALFORMED", "field.missing")
+        return r
+    after_ack: bool = sess.established or kind == "HELLO_ACK"
+    if peer == ROLE_WORKER:
+        if ids.boot_id == "":
+            r.err = wire_error("MALFORMED", "field.missing")
+            return r
+        if after_ack and (ids.session_id == "" or ids.worker_id == ""):
+            r.err = wire_error("MALFORMED", "field.missing")
+            return r
+    else:
+        if after_ack and (ids.session_id == "" or ids.coordinator_epoch < 0):
+            r.err = wire_error("MALFORMED", "field.missing")
+            return r
+        if (_in(kind, TASK_KINDS) or _in(kind, MODEL_KINDS)) and ids.boot_id == "":
+            r.err = wire_error("MALFORMED", "field.missing")
+            return r
+    if sess.established:
+        if sess.session_id != "" and ids.session_id != sess.session_id:
+            r.err = wire_error("PERMISSION", "session.mismatch")
+            return r
+        if peer == ROLE_WORKER:
+            if sess.worker_id != "" and ids.worker_id != sess.worker_id:
+                r.err = wire_error("PERMISSION", "session.worker_mismatch")
+                return r
+            if sess.boot_id != "" and ids.boot_id != sess.boot_id:
+                r.err = wire_error("LEASE_STALE", "boot.changed")
+                return r
+        else:
+            if sess.boot_id != "" and ids.boot_id != "" and ids.boot_id != sess.boot_id:
+                r.err = wire_error("LEASE_STALE", "boot.changed")
+                return r
+            if sess.coordinator_epoch >= 0 and ids.coordinator_epoch != sess.coordinator_epoch:
+                r.err = wire_error("LEASE_STALE", "epoch.mismatch")
+                return r
+    # -- lease fields for task kinds (matching against the active lease is the scheduler's)
+    if _in(kind, TASK_KINDS):
+        if ids.request_id == "" or ids.task_id == "" or ids.lease_id == "" or ids.attempt < 1 or ids.fence < 0:
+            r.err = wire_error("MALFORMED", "field.missing")
+            return r
+    # -- body schema
+    body: JVal = jv_get(obj, "body")
+    _check_body(c, kind, body, ids.coordinator_epoch)
+    if c.bad():
+        r.err = c.error()
+        return r
+    env: Envelope = Envelope(kind)
+    env.ids = ids
+    env.body = body
+    r.env = env
+    return r
+
+
+def parse_envelope(payload: list[u8], sess: Session) -> EnvResult:
+    """JSON decode of one frame payload, then validate_envelope."""
+    jr: JResult = decode_object(payload)
+    if not jr.err.ok():
+        r: EnvResult = EnvResult()
+        r.err = jr.err
+        return r
+    return validate_envelope(jr.val, sess)
+
+
+# ------------------------------------------------------------------ build ---
+
+def _set_id(o: JVal, key: str, v: str) -> None:
+    if v != "":
+        s: JVal = jv_str(v)
+        jv_set(o, key, s)
+
+
+def _set_int(o: JVal, key: str, v: int) -> None:
+    if v >= 0:
+        n: JVal = jv_int(v)
+        jv_set(o, key, n)
+
+
+def envelope_value(env: Envelope) -> JVal:
+    """The JSON object of `env` (absent fields omitted; JSON null is never written)."""
+    o: JVal = jv_obj()
+    _set_int(o, "protocol_major", env.ids.protocol_major)
+    _set_int(o, "protocol_minor", env.ids.protocol_minor)
+    k: JVal = jv_str(env.kind)
+    jv_set(o, "kind", k)
+    _set_id(o, "msg_id", env.ids.msg_id)
+    _set_id(o, "reply_to", env.ids.reply_to)
+    _set_id(o, "session_id", env.ids.session_id)
+    _set_id(o, "worker_id", env.ids.worker_id)
+    _set_id(o, "boot_id", env.ids.boot_id)
+    _set_int(o, "coordinator_epoch", env.ids.coordinator_epoch)
+    _set_id(o, "request_id", env.ids.request_id)
+    _set_id(o, "task_id", env.ids.task_id)
+    _set_int(o, "attempt", env.ids.attempt)
+    _set_id(o, "lease_id", env.ids.lease_id)
+    _set_int(o, "fence", env.ids.fence)
+    _set_int(o, "sent_utc", env.ids.sent_utc)
+    jv_set(o, "body", env.body)
+    return o
+
+
+def encode_envelope(env: Envelope, max_frame: int) -> FrameBytes:
+    """`env` as one wire frame: sorted-key compact JSON behind the u32 BE length."""
+    o: JVal = envelope_value(env)
+    jb: JBytes = encode_bytes(o)
+    if not jb.err.ok():
+        r: FrameBytes = FrameBytes()
+        r.err = jb.err
+        return r
+    return encode_frame(jb.data, max_frame)
+
+
+def error_value(err: WireError, safe_message: str, retryable: bool) -> JVal:
+    """A contract Error object for `err`. `safe_message` must hold no secrets, paths,
+    prompts or model text."""
+    e: JVal = jv_obj()
+    c: JVal = jv_str(err.code)
+    jv_set(e, "code", c)
+    cat: JVal = jv_str(err.category)
+    jv_set(e, "category", cat)
+    d: JVal = jv_str(err.detail)
+    jv_set(e, "detail", d)
+    rh: JVal = jv_bool(retryable)
+    jv_set(e, "retryable_hint", rh)
+    m: JVal = jv_str(safe_message)
+    jv_set(e, "safe_message", m)
+    return e
+
+
+# ------------------------------------------------------------- versioning ---
+
+class VersionPick:
+    """negotiate_version result: the selected major/minor, or `err`."""
+    major: int
+    minor: int
+    err: WireError
+
+    def __init__(self) -> None:
+        self.major = -1
+        self.minor = -1
+        self.err = no_error()
+
+
+def _vless(a_major: int, a_minor: int, b_major: int, b_minor: int) -> bool:
+    if a_major != b_major:
+        return a_major < b_major
+    return a_minor < b_minor
+
+
+def negotiate_version(peer_min_major: int, peer_min_minor: int, peer_max_major: int, peer_max_minor: int, our_min_major: int, our_min_minor: int, our_max_major: int, our_max_minor: int) -> VersionPick:
+    """Highest version inside both ranges (common.md section 6 rule 6). No common major gives
+    UNSUPPORTED/protocol.major; a common major with no common minor gives
+    UNSUPPORTED/protocol.minor. There is never a downgrade below our minimum."""
+    p: VersionPick = VersionPick()
+    if _vless(peer_max_major, peer_max_minor, peer_min_major, peer_min_minor):
+        p.err = wire_error("MALFORMED", "protocol.range")
+        return p
+    lo_major: int = our_min_major
+    lo_minor: int = our_min_minor
+    if _vless(our_min_major, our_min_minor, peer_min_major, peer_min_minor):
+        lo_major = peer_min_major
+        lo_minor = peer_min_minor
+    hi_major: int = our_max_major
+    hi_minor: int = our_max_minor
+    if _vless(peer_max_major, peer_max_minor, our_max_major, our_max_minor):
+        hi_major = peer_max_major
+        hi_minor = peer_max_minor
+    if _vless(hi_major, hi_minor, lo_major, lo_minor):
+        majors_overlap: bool = not (peer_max_major < our_min_major or our_max_major < peer_min_major)
+        if majors_overlap:
+            p.err = wire_error("UNSUPPORTED", "protocol.minor")
+        else:
+            p.err = wire_error("UNSUPPORTED", "protocol.major")
+        return p
+    p.major = hi_major
+    p.minor = hi_minor
+    return p
+
+
+def negotiate_hello(hello_body: JVal) -> VersionPick:
+    """negotiate_version between a HELLO body's protocol_min/protocol_max and this
+    implementation (1.0 only)."""
+    c: Chk = Chk()
+    mn: JVal = _need_kind(c, hello_body, "protocol_min", JV_OBJ)
+    mx: JVal = _need_kind(c, hello_body, "protocol_max", JV_OBJ)
+    if c.bad():
+        p: VersionPick = VersionPick()
+        p.err = c.error()
+        return p
+    a: int = _need_int(c, mn, "major", 0)
+    b: int = _need_int(c, mn, "minor", 0)
+    x: int = _need_int(c, mx, "major", 0)
+    y: int = _need_int(c, mx, "minor", 0)
+    if c.bad():
+        p2: VersionPick = VersionPick()
+        p2.err = c.error()
+        return p2
+    return negotiate_version(a, b, x, y, PROTOCOL_MAJOR, PROTOCOL_MINOR, PROTOCOL_MAJOR, PROTOCOL_MINOR)
+
+
+def local_deadline_ms(now_ms: int, remaining_ms: int) -> int:
+    """Wire deadlines are remaining durations from the sender; the receiver clamps them to
+    its own monotonic clock (`now_ms`). Negative remaining time is already expired."""
+    if remaining_ms < 0:
+        return now_ms
+    return now_ms + remaining_ms

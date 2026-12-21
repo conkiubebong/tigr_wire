@@ -1,0 +1,186 @@
+# Mutually authenticated TLS 1.3 (tigr_tls) on loopback, two processes (the blocking TLS
+# handshake needs both ends running). Enrollment is simulated by exchanging the two
+# self-signed certificates through DIR; each side pins the other's leaf.
+#   server: coordinator. Accepts one enrolled worker (HELLO -> HELLO_ACK tls_mutual ->
+#           HEARTBEAT), then refuses a second client whose certificate was never enrolled.
+#   client: worker.
+# Run with tests/run_tls.ps1. windows-x64 only (randomness and clock from tigr_win32).
+import fs
+import sys
+from testkit import Kit
+from tigr_net import Conn, Listener, listen, dial, sleep_ms
+from tls import ClientConfig, ServerConfig, ed25519_key
+from tls_net import TlsConn, tls_accept, tls_client
+from x509 import generate_local_tls_certificate, parse_certificate
+from pem import decode_all
+from sha2 import sha256
+from win32.random import random_bytes
+from win32.clock import unix_millis
+from tigr_wire.json import JVal, jv_get, hex_bytes
+from tigr_wire.frame import DEFAULT_MAX_FRAME
+from tigr_wire.envelope import Envelope, Session, EnvResult, VersionPick, ROLE_WORKER, ROLE_COORDINATOR, negotiate_hello
+from tigr_wire.tlsx import TlsRecv, peer_cert_pin, pin_matches, tls_send_envelope, tls_recv_envelope, tls_recv_frame
+from msgs import hello, hello_ack, heartbeat
+
+
+def wait_file(path: str, ms: int) -> bool:
+    waited: int = 0
+    while not fs.exists(path):
+        if waited > ms:
+            return False
+        sleep_ms(50)
+        waited += 50
+    sleep_ms(50)
+    return True
+
+
+def pem_der(path: str) -> list[int]:
+    blocks = decode_all(fs.read_bytes(path))
+    return blocks[0].data
+
+
+def ints_hex(xs: list[int]) -> str:
+    b: list[u8] = []
+    for x in xs:
+        b.append(u8(x))
+    return hex_bytes(b)
+
+
+def server(dir: str) -> int:
+    k: Kit = Kit()
+    now: int = unix_millis()
+    cert = generate_local_tls_certificate(random_bytes(32), ["localhost"], now // 1000 - 3600, 1)
+    fs.write_text(dir + "/coord.pem", cert.cert_pem)
+    k.check("worker enrolled", wait_file(dir + "/worker.pem", 60000))
+    worker_der: list[int] = pem_der(dir + "/worker.pem")
+    worker_pin: list[int] = sha256(worker_der)
+    print("server: enrolled worker pin " + ints_hex(worker_pin))
+    ln: Listener = listen("127.0.0.1:0", 4)
+    fs.write_text(dir + "/port.txt", str(ln.addr().port))
+    # --- connection 1: enrolled worker
+    cfg: ServerConfig = ServerConfig()
+    cfg.seed = random_bytes(48)
+    cfg.now_ms = unix_millis()
+    cfg.add_certificate([cert.cert_der], ed25519_key(cert.seed), parse_certificate(cert.cert_der))
+    cfg.client_auth = True
+    cfg.client_roots = [parse_certificate(worker_der)]
+    raw: Conn = ln.accept()
+    t: TlsConn = tls_accept(raw, cfg, 60000)
+    k.check("server handshake", t.err == 0)
+    if t.err != 0:
+        print("server handshake failed: " + t.error_text())
+        return k.done("test_tls server")
+    print("server: suite " + t.tls.cipher_suite_name())
+    k.check("peer certificate matches enrolled pin", pin_matches(t, worker_pin))
+    csess: Session = Session(ROLE_COORDINATOR)
+    csess.security_mode = "tls_mutual"
+    hr: EnvResult = tls_recv_envelope(t, csess, 30000)
+    k.eq("server: HELLO over TLS", hr.err.text(), "ok")
+    pick: VersionPick = negotiate_hello(hr.env.body)
+    k.check("server: negotiated 1.0", pick.err.ok() and pick.major == 1 and pick.minor == 0)
+    csess.session_id = "session-tls-1"
+    csess.worker_id = "worker-tls-1"
+    csess.boot_id = hr.env.ids.boot_id
+    csess.coordinator_epoch = 3
+    ack: Envelope = hello_ack(hr.env.ids.msg_id, csess, pick)
+    k.eq("server: send HELLO_ACK", tls_send_envelope(t, ack, DEFAULT_MAX_FRAME, 30000).text(), "ok")
+    csess.established = True
+    hb: EnvResult = tls_recv_envelope(t, csess, 30000)
+    k.eq("server: HEARTBEAT in session", hb.err.text(), "ok")
+    k.eq("server: heartbeat health", jv_get(hb.env.body, "health").s, "ok")
+    big: TlsRecv = tls_recv_frame(t, DEFAULT_MAX_FRAME, 30000)
+    k.eq("server: hostile length through TLS", big.err.text(), "MALFORMED/frame.too_large")
+    k.check("server: hostile rejected after 4 bytes", big.got == 4 and len(big.payload) == 0)
+    t.close()
+    # --- connection 2: a client whose certificate was never enrolled
+    cfg2: ServerConfig = ServerConfig()
+    cfg2.seed = random_bytes(48)
+    cfg2.now_ms = unix_millis()
+    cfg2.add_certificate([cert.cert_der], ed25519_key(cert.seed), parse_certificate(cert.cert_der))
+    cfg2.client_auth = True
+    cfg2.client_roots = [parse_certificate(worker_der)]
+    raw2: Conn = ln.accept()
+    t2: TlsConn = tls_accept(raw2, cfg2, 60000)
+    k.check("server: unenrolled client refused", t2.err != 0)
+    print("server: unenrolled client -> " + t2.error_text())
+    raw2.close()
+    ln.close()
+    return k.done("test_tls server")
+
+
+def client(dir: str) -> int:
+    k: Kit = Kit()
+    now: int = unix_millis()
+    mine = generate_local_tls_certificate(random_bytes(32), ["worker.local"], now // 1000 - 3600, 1)
+    fs.write_text(dir + "/worker.pem", mine.cert_pem)
+    k.check("coordinator cert", wait_file(dir + "/coord.pem", 60000))
+    k.check("port", wait_file(dir + "/port.txt", 60000))
+    coord_pin: list[int] = sha256(pem_der(dir + "/coord.pem"))
+    port: str = fs.read_text(dir + "/port.txt").strip()
+    cfg: ClientConfig = ClientConfig("localhost")
+    cfg.seed = random_bytes(48)
+    cfg.now_ms = unix_millis()
+    cfg.pinned_certs = [coord_pin]
+    cfg.client_chain = [mine.cert_der]
+    cfg.client_key = ed25519_key(mine.seed)
+    cfg.has_client_cert = True
+    c: Conn = dial("127.0.0.1:" + port, 10000)
+    t: TlsConn = tls_client(c, cfg, 60000)
+    k.check("client handshake", t.err == 0)
+    if t.err != 0:
+        print("client handshake failed: " + t.error_text())
+        return k.done("test_tls client")
+    k.check("client: coordinator matches pin", pin_matches(t, coord_pin))
+    wsess: Session = Session(ROLE_WORKER)
+    wsess.security_mode = "tls_mutual"
+    h: Envelope = hello("boot-tls-1", 1, 1)
+    k.eq("client: send HELLO", tls_send_envelope(t, h, DEFAULT_MAX_FRAME, 30000).text(), "ok")
+    ar: EnvResult = tls_recv_envelope(t, wsess, 30000)
+    k.eq("client: HELLO_ACK over TLS", ar.err.text(), "ok")
+    k.eq("client: security_mode", jv_get(ar.env.body, "security_mode").s, "tls_mutual")
+    wsess.session_id = ar.env.ids.session_id
+    wsess.worker_id = ar.env.ids.worker_id
+    wsess.boot_id = "boot-tls-1"
+    wsess.coordinator_epoch = ar.env.ids.coordinator_epoch
+    wsess.established = True
+    hb: Envelope = heartbeat(wsess, 1, wsess.session_id, "boot-tls-1")
+    k.eq("client: send HEARTBEAT", tls_send_envelope(t, hb, DEFAULT_MAX_FRAME, 30000).text(), "ok")
+    hostile: list[u8] = [u8(255), u8(255), u8(255), u8(255)]
+    k.check("client: send hostile header", t.write(hostile, 0, 4) == 4)
+    t.close_and_wait(3000)
+    # --- an unenrolled certificate must not get a session
+    other = generate_local_tls_certificate(random_bytes(32), ["intruder.local"], now // 1000 - 3600, 1)
+    cfg2: ClientConfig = ClientConfig("localhost")
+    cfg2.seed = random_bytes(48)
+    cfg2.now_ms = unix_millis()
+    cfg2.pinned_certs = [coord_pin]
+    cfg2.client_chain = [other.cert_der]
+    cfg2.client_key = ed25519_key(other.seed)
+    cfg2.has_client_cert = True
+    c2: Conn = dial("127.0.0.1:" + port, 10000)
+    t2: TlsConn = tls_client(c2, cfg2, 30000)
+    ok2: bool = True
+    if t2.err == 0:
+        # TLS 1.3: the client may finish before the server's verdict arrives; a read shows it
+        buf: list[u8] = [u8(0)]
+        t2.conn.set_read_deadline(10000)
+        r: int = t2.read(buf, 0, 1)
+        ok2 = r < 0
+        print("client: unenrolled read after handshake -> " + str(r) + " " + t2.error_text())
+    else:
+        print("client: unenrolled handshake -> " + t2.error_text())
+    k.check("client: unenrolled certificate gets no session", ok2)
+    c2.close()
+    return k.done("test_tls client")
+
+
+def main() -> int:
+    if len(sys.argv) < 3:
+        print("usage: test_tls.tg server|client DIR")
+        return 2
+    if sys.argv[1] == "server":
+        return server(sys.argv[2])
+    return client(sys.argv[2])
+
+
+sys.exit(main())

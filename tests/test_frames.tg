@@ -1,0 +1,120 @@
+# The 8 byte-level vectors of contracts/v1/fixtures/frames.json, read from the contract
+# itself, plus the hostile-length and size-cap cases (wire.md section 1.1).
+# Run: daomai run --path . --path tests tests/test_frames.tg [FIXTURES_DIR]
+import sys
+from testkit import Kit, read_file_bytes
+from tigr_wire.json import JVal, JResult, JBytes, JV_ARR, decode_object, decode_text, encode_bytes, jv_get, unhex, hex_bytes, str_bytes
+from tigr_wire.frame import FrameDecoder, FrameBytes, FD_NEED_MORE, FD_FRAME, FD_ERROR, DEFAULT_MAX_FRAME, HARD_MAX_FRAME, encode_frame, check_length, clamp_max_frame
+from tigr_wire.envelope import Session, EnvResult, ROLE_COORDINATOR, parse_envelope
+
+DEFAULT_FIXTURES: str = "E:/github/TigrAI/contracts/v1/fixtures"
+
+
+def run_vector(hexs: str) -> str:
+    """Feed the vector to a fresh decoder (1 MiB) as a coordinator receiving from a worker;
+    describe the outcome."""
+    data: list[u8] = unhex(hexs)
+    dec: FrameDecoder = FrameDecoder(DEFAULT_MAX_FRAME)
+    st: int = dec.feed(data, 0, len(data))
+    if st == FD_ERROR:
+        return "frame:" + dec.err.text() + ";alloc=" + str(len(dec.payload)) + ";want=" + str(dec.want)
+    if st == FD_NEED_MORE:
+        return "need_more:" + str(dec.pending_bytes())
+    payload: list[u8] = dec.take()
+    sess: Session = Session(ROLE_COORDINATOR)
+    sess.established = True
+    er: EnvResult = parse_envelope(payload, sess)
+    return "frame_ok;envelope:" + er.err.text()
+
+
+def main() -> int:
+    k: Kit = Kit()
+    fx: str = DEFAULT_FIXTURES
+    if len(sys.argv) > 1:
+        fx = sys.argv[1]
+    raw: list[u8] = read_file_bytes(fx + "/frames.json")
+    jr: JResult = decode_object(raw)
+    k.eq("frames.json decodes", jr.err.text(), "ok")
+    vecs: JVal = jv_get(jr.val, "vectors")
+    k.check("8 vectors", vecs.kind == JV_ARR and len(vecs.items) == 8)
+    # expected outcome per vector id, from each vector's "expect" text
+    ids: list[str] = ["frame-ok-minimal-object", "frame-empty", "frame-over-default", "frame-over-hard-cap", "frame-trailing-bytes", "frame-invalid-utf8", "frame-top-level-array", "frame-short-read"]
+    want: list[str] = ["frame_ok;envelope:MALFORMED/field.missing", "frame:MALFORMED/frame.empty;alloc=0;want=-1", "frame:MALFORMED/frame.too_large;alloc=0;want=-1", "frame:MALFORMED/frame.too_large;alloc=0;want=-1", "frame_ok;envelope:MALFORMED/json.trailing", "frame_ok;envelope:MALFORMED/json.utf8", "frame_ok;envelope:MALFORMED/json.not_object", "need_more:6"]
+    seen: int = 0
+    for v in vecs.items:
+        vid: str = jv_get(v, "id").s
+        hx: str = jv_get(v, "hex").s
+        got: str = run_vector(hx)
+        i: int = 0
+        while i < len(ids):
+            if ids[i] == vid:
+                k.eq(vid, got, want[i])
+                print("vector " + vid + " -> " + got)
+                seen += 1
+            i += 1
+        # encoder side: every vector whose length prefix is honest re-encodes byte-exact
+        all_bytes: list[u8] = unhex(hx)
+        if len(all_bytes) > 4:
+            n: int = len(all_bytes) - 4
+            body: list[u8] = all_bytes[4:len(all_bytes)]
+            declared: int = int(all_bytes[0]) * 16777216 + int(all_bytes[1]) * 65536 + int(all_bytes[2]) * 256 + int(all_bytes[3])
+            if declared == n:
+                fb: FrameBytes = encode_frame(body, DEFAULT_MAX_FRAME)
+                k.eq(vid + " encode", hex_bytes(fb.data), hx)
+                print("encode " + vid + " -> byte-exact " + str(hex_bytes(fb.data) == hx))
+    k.check("all 8 vector ids known", seen == 8)
+    # the envelope encoder reproduces vector 1 from a decoded value
+    v1: JResult = decode_text('{"a":1}')
+    e1: JBytes = encode_bytes(v1.val)
+    f1: FrameBytes = encode_frame(e1.data, DEFAULT_MAX_FRAME)
+    k.eq("value->frame matches frame-ok-minimal-object", hex_bytes(f1.data), "000000077b2261223a317d")
+    # --- hostile lengths: rejected on the 4th header byte, nothing allocated
+    d1: FrameDecoder = FrameDecoder(DEFAULT_MAX_FRAME)
+    hdr: list[u8] = unhex("ffffffff")
+    s1: int = d1.feed(hdr, 0, 3)
+    k.check("3 header bytes need more", s1 == FD_NEED_MORE)
+    s1b: int = d1.feed(hdr, 3, 1)
+    k.check("ffffffff rejected at 4th byte", s1b == FD_ERROR and d1.err.text() == "MALFORMED/frame.too_large" and len(d1.payload) == 0 and d1.want == -1)
+    # a decoder configured above the hard cap is clamped to 4 MiB
+    d2: FrameDecoder = FrameDecoder(1099511627776)
+    k.check("max_frame clamped", d2.max_frame == HARD_MAX_FRAME)
+    over: list[u8] = unhex("00400001")
+    s2: int = d2.feed(over, 0, 4)
+    k.check("4 MiB + 1 rejected even when 1 TiB negotiated", s2 == FD_ERROR and len(d2.payload) == 0)
+    d3: FrameDecoder = FrameDecoder(HARD_MAX_FRAME)
+    at_cap: list[u8] = unhex("00400000")
+    s3: int = d3.feed(at_cap, 0, 4)
+    k.check("exactly 4 MiB accepted under a 4 MiB limit", s3 == FD_NEED_MORE and d3.want == HARD_MAX_FRAME)
+    k.eq("1 MiB exact ok", check_length(1048576, DEFAULT_MAX_FRAME).text(), "ok")
+    k.eq("1 MiB + 1", check_length(1048577, DEFAULT_MAX_FRAME).text(), "MALFORMED/frame.too_large")
+    # after an error the decoder stays failed
+    more: list[u8] = unhex("000000027b7d")
+    s4: int = d1.feed(more, 0, len(more))
+    k.check("decoder stays failed", s4 == FD_ERROR)
+    # encoder refuses what a receiver would reject
+    empty: list[u8] = []
+    fe: FrameBytes = encode_frame(empty, DEFAULT_MAX_FRAME)
+    k.eq("encode empty", fe.err.text(), "MALFORMED/frame.empty")
+    # --- streaming: two frames split at arbitrary points
+    stream: list[u8] = unhex("000000027b7d000000077b2261223a317d")
+    d5: FrameDecoder = FrameDecoder(DEFAULT_MAX_FRAME)
+    got_frames: list[str] = []
+    pos: int = 0
+    while pos < len(stream):
+        st: int = d5.feed(stream, pos, 1)
+        pos += d5.consumed()
+        if st == FD_FRAME:
+            p: list[u8] = d5.take()
+            got_frames.append(hex_bytes(p))
+    k.check("byte-at-a-time stream", len(got_frames) == 2 and got_frames[0] == "7b7d" and got_frames[1] == "7b2261223a317d")
+    d6: FrameDecoder = FrameDecoder(DEFAULT_MAX_FRAME)
+    s6: int = d6.feed(stream, 0, len(stream))
+    used6: int = d6.consumed()
+    k.check("first of two frames in one feed", s6 == FD_FRAME and used6 == 6)
+    p6: list[u8] = d6.take()
+    s6b: int = d6.feed(stream, used6, len(stream) - used6)
+    k.check("second frame after take", s6b == FD_FRAME and hex_bytes(d6.take()) == "7b2261223a317d")
+    return k.done("test_frames")
+
+
+sys.exit(main())
