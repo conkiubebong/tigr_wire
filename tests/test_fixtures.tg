@@ -10,7 +10,7 @@
 import fs
 import sys
 from testkit import Kit, read_file_bytes
-from tigr_wire.json import JVal, JResult, JBytes, JV_OBJ, JV_ARR, JV_STR, decode_object, canonical_bytes, encode_bytes, jv_get, jv_has, hex_bytes, bytes_equal, bytes_text
+from tigr_wire.json import JVal, JResult, JBytes, JV_OBJ, JV_ARR, JV_STR, decode_object, decode_text, canonical_bytes, encode_bytes, jv_get, jv_has, jv_without, hex_bytes, bytes_equal, bytes_text
 from tigr_wire.envelope import Session, EnvResult, ROLE_COORDINATOR, ROLE_WORKER, parse_envelope, validate_claim, validate_expert_result
 from tigr_wire.errors import WireError
 from tigr_wire.digest import DigestResult, canonical_digest, canonical_digest_without
@@ -148,6 +148,16 @@ def main() -> int:
     d3: DigestResult = canonical_digest_without(td, drop2)
     print("digest idempotency_digest(envelope_task_offer.body) = " + d3.hex + " " + d3.err.text())
     k.eq("offer digest computed", d3.err.text(), "ok")
+    old_offer: JVal = jv_without(td, drop2)
+    old_digest: DigestResult = canonical_digest(old_offer)
+    k.eq("offer omission agrees with the legacy filtered object", d3.hex, old_digest.hex)
+    filtered: JResult = decode_text('{"drop":2.5,"nested":{"drop":1},"keep":3}')
+    expected: JResult = decode_text('{"keep":3,"nested":{"drop":1}}')
+    drops: list[str] = ["drop"]
+    actual_digest: DigestResult = canonical_digest_without(filtered.val, drops)
+    expected_digest: DigestResult = canonical_digest(expected.val)
+    k.eq("digest filters only root members", actual_digest.hex, expected_digest.hex)
+    k.eq("digest leaves source intact", canonical_bytes(filtered.val).err.text(), "MALFORMED/canonical.float")
     print("fixture value manifest_digest(f32) = " + jv_get(m1.val, "manifest_digest").s)
     print("fixture value idempotency_digest(offer) = " + jv_get(td, "idempotency_digest").s)
     return k.done("test_fixtures")

@@ -1,8 +1,8 @@
 # tigr_wire.digest - Digest of a hashed contract object: lowercase hex SHA-256 of
 # canonical(x) (common.md sections 2 and 5). Needs tigr_sha256 (import `sha2`).
 from sha2 import sha256_hex
-from tigr_wire.errors import WireError, no_error
-from tigr_wire.json import JVal, JBytes, canonical_bytes, jv_without
+from tigr_wire.errors import WireError, no_error, wire_error
+from tigr_wire.json import JVal, JBytes, JV_OBJ, jv_obj, canonical_bytes, canonical_bytes_without
 
 
 class DigestResult:
@@ -15,12 +15,10 @@ class DigestResult:
         self.err = no_error()
 
 
-def canonical_digest(v: JVal) -> DigestResult:
-    """sha256(canonical(v)) as lowercase hex."""
+def _digest_bytes(cb: JBytes) -> DigestResult:
     r: DigestResult = DigestResult()
-    cb: JBytes = canonical_bytes(v)
     if not cb.err.ok():
-        r.err = cb.err
+        r.err = wire_error(cb.err.code, cb.err.detail)
         return r
     ints: list[int] = []
     for b in cb.data:
@@ -29,8 +27,17 @@ def canonical_digest(v: JVal) -> DigestResult:
     return r
 
 
+def canonical_digest(v: JVal) -> DigestResult:
+    """sha256(canonical(v)) as lowercase hex."""
+    cb: JBytes = canonical_bytes(v)
+    return _digest_bytes(cb)
+
+
 def canonical_digest_without(obj: JVal, drop: list[str]) -> DigestResult:
     """canonical_digest of `obj` minus the members in `drop`, e.g. a ModelManifest without
     `manifest_digest`, or a TaskDescriptor without idempotency_digest, ttl_ms and placement."""
-    cut: JVal = jv_without(obj, drop)
-    return canonical_digest(cut)
+    if obj.kind != JV_OBJ:
+        empty: JVal = jv_obj()
+        return canonical_digest(empty)
+    cb: JBytes = canonical_bytes_without(obj, drop)
+    return _digest_bytes(cb)

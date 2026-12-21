@@ -287,9 +287,9 @@ class JParser:
     max_coll: int
 
     def __init__(self, data: list[u8], max_depth: int, max_coll: int) -> None:
+        self.n = len(data)
         self.data = data
         self.pos = 0
-        self.n = len(data)
         self.code = ""
         self.detail = ""
         self.max_depth = max_depth
@@ -572,7 +572,9 @@ def decode_json(data: list[u8], max_depth: int, max_coll: int) -> JResult:
         bad: JVal = jv_none()
         e: WireError = wire_error("MALFORMED", "json.utf8")
         return JResult(bad, e)
-    p: JParser = JParser(data, max_depth, max_coll)
+    # The parser owns its input buffer; callers retain their original bytes.
+    owned_data: list[u8] = data[0:len(data)]
+    p: JParser = JParser(owned_data, max_depth, max_coll)
     v: JVal = p.parse_value(0)
     if p.code == "":
         p.skip_ws()
@@ -719,7 +721,18 @@ def sorted_member_order(obj: JVal) -> list[int]:
     return order
 
 
-def _encode(v: JVal, out: list[u8], canonical: bool, depth: int) -> WireError:
+def _member_order(v: JVal, drop: list[str], depth: int) -> list[int]:
+    order: list[int] = sorted_member_order(v)
+    if depth != 0 or len(drop) == 0:
+        return order
+    kept: list[int] = []
+    for idx in order:
+        if v.keys[idx] not in drop:
+            kept.append(idx)
+    return kept
+
+
+def _encode(v: JVal, out: list[u8], canonical: bool, depth: int, drop: list[str]) -> WireError:
     k: int = v.kind
     if k == JV_INT:
         if v.i > INT_MAX or v.i < 0 - INT_MAX:
@@ -752,7 +765,7 @@ def _encode(v: JVal, out: list[u8], canonical: bool, depth: int) -> WireError:
         while i < len(v.items):
             if i > 0:
                 out.append(u8(44))
-            e: WireError = _encode(v.items[i], out, canonical, depth + 1)
+            e: WireError = _encode(v.items[i], out, canonical, depth + 1, drop)
             if not e.ok():
                 return e
             i += 1
@@ -761,9 +774,11 @@ def _encode(v: JVal, out: list[u8], canonical: bool, depth: int) -> WireError:
     if k == JV_OBJ:
         if depth + 1 > MAX_DEPTH:
             return wire_error("MALFORMED", "json.depth")
-        if len(v.keys) > MAX_COLLECTION:
+        if (depth != 0 or len(drop) == 0) and len(v.keys) > MAX_COLLECTION:
             return wire_error("MALFORMED", "json.collection")
-        order: list[int] = sorted_member_order(v)
+        order: list[int] = _member_order(v, drop, depth)
+        if len(order) > MAX_COLLECTION:
+            return wire_error("MALFORMED", "json.collection")
         out.append(u8(123))
         prev: list[u8] = []
         j: int = 0
@@ -776,7 +791,7 @@ def _encode(v: JVal, out: list[u8], canonical: bool, depth: int) -> WireError:
                 out.append(u8(44))
             _put_str(out, v.keys[idx])
             out.append(u8(58))
-            e2: WireError = _encode(v.items[idx], out, canonical, depth + 1)
+            e2: WireError = _encode(v.items[idx], out, canonical, depth + 1, drop)
             if not e2.ok():
                 return e2
             prev = kb
@@ -790,8 +805,14 @@ def canonical_bytes(v: JVal) -> JBytes:
     """canonical(v) per common.md section 5. Fails with MALFORMED/canonical.float when any
     float is present, and with MALFORMED int.range / json.duplicate_key / json.depth /
     json.collection for values the wire cannot carry."""
+    drop: list[str] = []
+    return canonical_bytes_without(v, drop)
+
+
+def canonical_bytes_without(v: JVal, drop: list[str]) -> JBytes:
+    """Encode canonical bytes while omitting the named root object members."""
     r: JBytes = JBytes()
-    r.err = _encode(v, r.data, True, 0)
+    r.err = _encode(v, r.data, True, 0, drop)
     if not r.err.ok():
         r.data = []
     return r
@@ -801,7 +822,8 @@ def encode_bytes(v: JVal) -> JBytes:
     """Compact JSON with sorted keys, the canonical escapes and finite floats allowed: the
     form used for envelope payloads."""
     r: JBytes = JBytes()
-    r.err = _encode(v, r.data, False, 0)
+    drop: list[str] = []
+    r.err = _encode(v, r.data, False, 0, drop)
     if not r.err.ok():
         r.data = []
     return r
