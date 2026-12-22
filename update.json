@@ -21,7 +21,9 @@
       "sha256": "d760e6bcf067483d7db04a5c2e9878ca8e38bba9bad6e9bd9dbfaa7c3ae19a8b",
       "date": "2026-12-22",
       "dependencies": {
-        "tigr_sha256": "v0.4.1"
+        "tigr_sha256": "v0.4.1",
+        "tigr_net": "v0.3.2",
+        "tigr_tls": "v0.2.0"
       }
     }
   },
