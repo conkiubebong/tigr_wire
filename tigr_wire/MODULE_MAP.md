@@ -1,6 +1,6 @@
 # Module map
 
-Distribution `tigr_wire`. Original code (MIT, see LICENSE); no upstream port. The wire rules it
+Distribution `tigr_wire`. Original code (MIT OR Apache-2.0, see LICENSE-MIT and LICENSE-APACHE); no upstream port. The wire rules it
 implements are the TANN contract set 1.0.0 (`TigrAI/contracts/v1/common.md` sections 1, 4, 5, 6 and
 `wire.md` sections 1 and 2). User documentation is in [docs/](docs/README.md).
 

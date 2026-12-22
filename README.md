@@ -51,3 +51,7 @@ daomai build --strict --no-cache @paths tests/test_json.tg --target linux-x64 -o
 Run `work/builder-strict/json-linux` from the checkout on a Linux x64 host. The
 [strict builder API](tigr_wire/docs/README.md#strict-json-builders) documents moves
 and snapshots alongside the legacy aliasing helpers.
+
+## License
+
+Licensed under either of the MIT License ([tigr_wire/LICENSE-MIT](tigr_wire/LICENSE-MIT)) or the Apache License, Version 2.0 ([tigr_wire/LICENSE-APACHE](tigr_wire/LICENSE-APACHE)), at your option (MIT OR Apache-2.0).
