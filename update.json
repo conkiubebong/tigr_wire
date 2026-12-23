@@ -15,7 +15,16 @@
     "wire"
   ],
   "latest": "v0.1.0",
-  "versions": {},
+  "versions": {
+    "v0.1.0": {
+      "url": "https://github.com/conkiubebong/tigr_wire/releases/download/v0.1.0/tigr_wire-v0.1.0.zip",
+      "sha256": "e05dfb8f9b2f1b489283691635796c08ab9895a1e94b47b467004ee0d25652d6",
+      "date": "2026-12-24",
+      "dependencies": {
+        "tigr_sha256": "v0.4.1"
+      }
+    }
+  },
   "imports": [
     "tigr_wire"
   ],
