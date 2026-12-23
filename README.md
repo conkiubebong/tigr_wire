@@ -12,7 +12,8 @@ The core (`import tigr_wire`) is pure Tigr with no dependencies.
 
 ## Install
 
-Not released yet. Use the checkout: `daomai run --path <tigr_wire checkout> your.tg`.
+`daomai install tigr_wire-0.1.0` (installs `tigr_sha256` with it). The TCP and TLS transports also
+need `tigr_net` and `tigr_tls` installed.
 
 ## Quick start
 
